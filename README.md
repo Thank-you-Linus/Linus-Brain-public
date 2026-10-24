@@ -1,5 +1,7 @@
 # Linus Brain - AI Learning for Home Assistant
 
+> **Ce que Linus Brain vous apporte dès le jour 1, après 4 semaines de données, et ce qui n'est pas encore disponible :** [la promesse](https://github.com/Thank-you-Linus/Linus-Brain-public/blob/master/custom_components/linus_brain/PROMESSE.md) ([English](https://github.com/Thank-you-Linus/Linus-Brain-public/blob/master/custom_components/linus_brain/PROMISE.md)).
+
 [![GitHub Release](https://img.shields.io/badge/version-0.3.0-blue.svg)](https://github.com/Thank-you-Linus/Linus-Brain)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![HACS](https://img.shields.io/badge/HACS-Default-orange.svg)](https://hacs.xyz)

@@ -16,7 +16,7 @@
           "url": "Your Supabase project URL",
           "api_key": "Your Supabase project's public anon key",
           "use_sun_elevation": "Use sun elevation in addition to illuminance for darkness detection (recommended)",
-          "dark_lux_threshold": "Lux threshold below which an area is considered dark (0-1000 lux, default: 20)",
+          "dark_lux_threshold": "Lux threshold below which an area with an illuminance sensor is considered dark (0-1000 lux, default: 20). If the sun elevation option is on, an area is also dark when the sun is less than 3° above the horizon.",
           "inactive_timeout": "Time in seconds before an area transitions from movement to inactive (1-3600s, default: 60)",
           "occupied_threshold": "Time in seconds before an area transitions from movement to occupied (1-7200s, default: 300)"
         }
@@ -47,7 +47,7 @@
     "step": {
       "init": {
         "title": "Linus Brain Options",
-        "description": "Configure advanced options for Linus Brain. These serve as local fallbacks when cloud values are unavailable.",
+        "description": "Configure advanced options for Linus Brain. The darkness threshold and sun elevation set here are the ones automatic lighting uses.",
         "data": {
           "use_sun_elevation": "Use Sun Elevation",
           "dark_lux_threshold": "Dark Lux Threshold",
@@ -59,7 +59,7 @@
         },
         "data_description": {
           "use_sun_elevation": "Use sun elevation in addition to illuminance for darkness detection (recommended)",
-          "dark_lux_threshold": "Lux threshold below which an area is considered dark (0-1000 lux, default: 20). Acts as fallback for areas without AI insights.",
+          "dark_lux_threshold": "Lux threshold below which an area with an illuminance sensor is considered dark (0-1000 lux, default: 20). If the sun elevation option is on, an area is also dark when the sun is less than 3° above the horizon.",
           "presence_detection_config": "Select which sensor types should trigger presence detection. Motion sensors are recommended for most setups. At least one option must be selected.",
           "inactive_timeout": "Time in seconds before an area transitions from movement to inactive (1-3600s, default: 60). Cloud values override this.",
           "occupied_threshold": "Time in seconds before an area transitions from movement to occupied (1-7200s, default: 300). Cloud values override this.",
@@ -132,6 +132,12 @@
       "feature_automatic_lighting": {
         "name": "Automatic Lighting - {area_name}"
       }
+    }
+  },
+  "issues": {
+    "learning_phase": {
+      "title": "Linus Brain learning phase",
+      "description": "The learning phase starts when you accept the trust contract and lasts 28 days. Yours ends on {end_date}; this notice will then disappear by itself.\n\nDuring this phase, the features available from day 1 work as usual. What Linus Brain does from day 1, what comes after 4 weeks of data and what is not available yet: [{promise_site}/PROMISE.md]({promise_site}/PROMISE.md). This promise is a separate document from the Trust contract."
     }
   }
 }

@@ -17,10 +17,19 @@ from unittest.mock import MagicMock
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers.translation import async_get_translations
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from .. import button, sensor, switch
-from ..const import CONTRACT_SITE, CONTRACT_URL_EN, CONTRACT_URL_FR, DOMAIN
+from ..const import (
+    CONTRACT_SITE,
+    CONTRACT_URL_EN,
+    CONTRACT_URL_FR,
+    DOMAIN,
+    PROMISE_SITE,
+    PROMISE_URL_EN,
+    PROMISE_URL_FR,
+)
 
 # Path to translation files
 TRANSLATIONS_DIR = Path(__file__).parent.parent / "translations"
@@ -577,3 +586,77 @@ class TestConsentTranslations:
         path = ("config", "step", "consent", "data", "accept_contract")
         for translations in (en_translations, fr_translations):
             assert "{contract_version}" in self._lookup(translations, path)
+
+
+class TestLearningPhaseTranslations:
+    """
+    Test the learning phase reminder (Repairs issue) translations.
+
+    Same link rule as the consent: the base URL is a placeholder, each
+    translation adds its own page, and any language other than French falls
+    back to English, hence to PROMISE.md.
+    """
+
+    PATHS = [
+        ("issues", "learning_phase", "title"),
+        ("issues", "learning_phase", "description"),
+    ]
+    END_DATE = "2026-10-28"
+
+    def test_keys_exist_in_both_languages(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        """Test that title and description are present and non-empty."""
+        for lang, translations in (("en", en_translations), ("fr", fr_translations)):
+            for path in self.PATHS:
+                value = TestConsentTranslations._lookup(translations, path)
+                assert (
+                    isinstance(value, str) and value.strip()
+                ), f"Missing or empty {'.'.join(path)} in {lang}.json"
+
+    def test_description_links_its_own_page(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        """Test that each description links its own promise, with no URL."""
+        path = ("issues", "learning_phase", "description")
+        for translations, own, other in (
+            (en_translations, PROMISE_URL_EN, PROMISE_URL_FR),
+            (fr_translations, PROMISE_URL_FR, PROMISE_URL_EN),
+        ):
+            description = TestConsentTranslations._lookup(translations, path)
+            link = own.replace(PROMISE_SITE, "{promise_site}")
+            assert f"[{link}]({link})" in description
+            assert other.replace(PROMISE_SITE, "") not in description
+            assert "https://" not in description  # hassfest refuses URLs
+            assert "{end_date}" in description
+
+    async def _rendered_description(self, hass: HomeAssistant, language: str) -> str:
+        """Render the reminder description as a user in `language` sees it."""
+        translations = await async_get_translations(hass, language, "issues", [DOMAIN])
+        description = translations[
+            f"component.{DOMAIN}.issues.learning_phase.description"
+        ]
+        return description.replace("{promise_site}", PROMISE_SITE).replace(
+            "{end_date}", self.END_DATE
+        )
+
+    async def test_french_user_gets_french_promise(
+        self, hass: HomeAssistant, expose_repo_integration: None
+    ) -> None:
+        """A user in French is sent to PROMESSE.md only."""
+        description = await self._rendered_description(hass, "fr")
+
+        assert f"[{PROMISE_URL_FR}]({PROMISE_URL_FR})" in description
+        assert PROMISE_URL_EN not in description
+        assert self.END_DATE in description
+
+    @pytest.mark.parametrize("language", ["en", "de", "es", "nl"])
+    async def test_other_languages_get_english_promise(
+        self, hass: HomeAssistant, expose_repo_integration: None, language: str
+    ) -> None:
+        """Any language other than French is sent to PROMISE.md only."""
+        description = await self._rendered_description(hass, language)
+
+        assert f"[{PROMISE_URL_EN}]({PROMISE_URL_EN})" in description
+        assert PROMISE_URL_FR not in description
+        assert self.END_DATE in description

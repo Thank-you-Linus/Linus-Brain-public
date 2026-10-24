@@ -205,7 +205,7 @@ class AreaManager:
 
         Args:
             hass: Home Assistant instance
-            insights_manager: Optional InsightsManager for AI-learned thresholds
+            insights_manager: Optional InsightsManager for cloud insights (shared values)
             config_entry: Optional config entry for user preferences
         """
         self.hass = hass
@@ -952,10 +952,14 @@ class AreaManager:
         - temperature: Temperature from configured sensor or average
         - humidity: Humidity from configured sensor or average
         - sun_elevation: Current sun angle
-        - is_dark: True if lux < dark_threshold OR sun < 3 degrees
+        - is_dark: True if lux < darkness threshold (option, default 20 lx)
+          OR sun < 3 degrees (sun only with the sun elevation option)
 
-        Thresholds are AI-learned via InsightsManager if available,
-        otherwise fall back to defaults (dark=20).
+        The darkness threshold is the dark_lux_threshold option (default
+        20 lx). A cloud insight replaces it only when instance_id is given:
+        no production caller passes one (lighting through ConditionEvaluator
+        and RuleEngine, the activity sensor's is_dark), so they all use the
+        option.
 
         Args:
             area_id: The area ID to check
@@ -993,7 +997,8 @@ class AreaManager:
             f"use_sun_elevation={use_sun_elevation}"
         )
 
-        # Determine dark threshold with priority: AI Insight > User Config > Default Constant
+        # Dark threshold: User Config > Default Constant; a cloud insight only
+        # when instance_id is given (no production caller passes one)
         # 1. Start with hardcoded default
         dark_threshold = DEFAULT_DARK_THRESHOLD_LUX  # 20.0 lux
 
@@ -1005,13 +1010,13 @@ class AreaManager:
                 CONF_DARK_LUX_THRESHOLD, DEFAULT_DARK_THRESHOLD_LUX
             )
 
-        # 3. Override with AI-learned threshold if available (highest priority)
+        # 3. Cloud insight (shared value, not learned per home), only when
+        # instance_id is given
         if self._insights_manager and instance_id:
             dark_insight = self._insights_manager.get_insight(
                 instance_id, area_id, "dark_threshold_lux"
             )
             if dark_insight and "value" in dark_insight:
-                # AI insight wins - this is the learned optimal value
                 dark_threshold = float(
                     dark_insight["value"].get("threshold", dark_threshold)
                 )

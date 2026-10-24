@@ -37,6 +37,7 @@ from .services import async_setup_services, async_unload_services
 from .utils.cloud_recovery import CloudRecoveryManager
 from .utils.event_listener import EventListener
 from .utils.insights_manager import InsightsManager
+from .utils.learning_phase import async_setup_learning_phase
 from .utils.light_learning import LightLearning
 from .utils.rule_engine import RuleEngine
 
@@ -391,6 +392,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """
     _LOGGER.info("Setting up Linus Brain integration")
 
+    # Learning phase reminder: synchronous, before any cloud I/O, so it neither
+    # delays the setup nor depends on the database being reachable
+    async_setup_learning_phase(hass, entry)
+
     # Retrieve configuration from the config entry
     supabase_url = entry.data.get(CONF_SUPABASE_URL)
     supabase_key = entry.data.get(CONF_SUPABASE_KEY)
@@ -457,7 +462,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await insights_manager.async_load(instance_id)
     _LOGGER.info(f"Loaded {len(insights_manager._cache)} insights from Supabase")
 
-    # Pass insights_manager to area_manager for AI-learned thresholds
+    # Pass insights_manager to area_manager for cloud insights (shared values)
     coordinator.area_manager._insights_manager = insights_manager
 
     # DON'T do the first refresh here - wait until after platforms are loaded

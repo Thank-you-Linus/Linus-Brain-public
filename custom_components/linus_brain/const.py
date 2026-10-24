@@ -36,6 +36,22 @@ CONTRACT_SITE = "https://thankyou-linus.com"
 CONTRACT_URL_FR = f"{CONTRACT_SITE}/contrat-de-confiance-linus-brain/"
 CONTRACT_URL_EN = f"{CONTRACT_SITE}/en/linus-brain-trust-contract/"
 
+# Learning phase: single definition, repeated word for word in PROMESSE.md,
+# PROMISE.md and the issues.learning_phase translations (tests check it):
+# "The learning phase starts when you accept the trust contract and lasts
+# 28 days." Start = entry.data[CONF_CONTRACT_ACCEPTED_AT]; end = start +
+# LEARNING_PHASE_DAYS, time alone. An entry without a readable date predates
+# the consent: its phase is over. See utils/learning_phase.py.
+LEARNING_PHASE_DAYS = 28
+# The promise lives in the component, so the public export publishes it. Same
+# placeholder pattern as CONTRACT_SITE: each translation adds its own page.
+PROMISE_SITE = (
+    "https://github.com/Thank-you-Linus/Linus-Brain-public"
+    "/blob/master/custom_components/linus_brain"
+)
+PROMISE_URL_FR = f"{PROMISE_SITE}/PROMESSE.md"
+PROMISE_URL_EN = f"{PROMISE_SITE}/PROMISE.md"
+
 # Activity types
 ACTIVITY_EMPTY = "empty"
 
@@ -184,7 +200,7 @@ DEFAULT_AUTOLIGHT_APP = {
                     "condition": "area_state",
                     "area_id": "current",
                     "attribute": "is_dark",
-                    "description": "Area is dark (lux < 20 OR sun < 3°)",
+                    "description": "Area is dark (lux < darkness threshold (option, default 20 lx) OR sun < 3°)",
                 }
             ],
             "actions": [
@@ -214,7 +230,7 @@ DEFAULT_AUTOLIGHT_APP = {
                     "condition": "area_state",
                     "area_id": "current",
                     "attribute": "is_dark",
-                    "description": "Area is dark (lux < 20 OR sun < 3°)",
+                    "description": "Area is dark (lux < darkness threshold (option, default 20 lx) OR sun < 3°)",
                 }
             ],
             "actions": [

@@ -382,9 +382,9 @@ class LinusBrainOptionsFlow(config_entries.OptionsFlow):
                     "Disable this to test illuminance-based automation during nighttime."
                 ),
                 "dark_lux_threshold_desc": (
-                    "Local default lux level below which an area is considered dark. "
-                    "This serves as a fallback before AI-learned insights. "
-                    "Cloud/AI values have priority. Default: 20 lux. Range: 0-1000 lux."
+                    "Lux level below which an area with an illuminance sensor is "
+                    "considered dark; automatic lighting uses this value. "
+                    "Default: 20 lux. Range: 0-1000 lux."
                 ),
                 "presence_detection_config_desc": (
                     "Select which sensor types should trigger presence detection. "

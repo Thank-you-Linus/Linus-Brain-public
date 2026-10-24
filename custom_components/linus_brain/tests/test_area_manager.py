@@ -17,7 +17,11 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from ..const import CONF_DARK_LUX_THRESHOLD, CONF_USE_SUN_ELEVATION
+from ..sensor import LinusAreaContextSensor
 from ..utils.area_manager import AreaManager
+from ..utils.condition_evaluator import ConditionEvaluator
+from ..utils.entity_resolver import EntityResolver
 
 
 @pytest.fixture
@@ -359,7 +363,7 @@ class TestAreaManagerEnvironmentalState:
     def test_get_area_environmental_state_uses_insights_dark_threshold(
         self, area_manager, hass
     ):
-        """Test that is_dark uses AI-learned threshold from insights manager."""
+        """Test that is_dark uses the cloud insight threshold when instance_id is given."""
         # Set up mock insights manager
         mock_insights = MagicMock()
         mock_insights.get_insight = MagicMock(
@@ -484,6 +488,132 @@ class TestAreaManagerEnvironmentalState:
         # Should use default thresholds and NOT call insights manager
         assert result["is_dark"] is True
         mock_insights.get_insight.assert_not_called()
+
+
+class TestDarknessDecisionMatchesPromise:
+    """The darkness decision is the one PROMESSE.md / PROMISE.md describe.
+
+    Called like the lighting callers do (no instance_id): an area with an
+    illuminance sensor is dark below the darkness threshold option, or when the
+    sun is under 3 degrees if the sun elevation option is on; an area without
+    one depends on the sun alone, and is never dark with the option off.
+    """
+
+    @staticmethod
+    def _configure(
+        area_manager,
+        hass,
+        *,
+        lux: float | None,
+        sun: float,
+        threshold: float,
+        use_sun: bool,
+    ) -> None:
+        """Set the options and the illuminance / sun states."""
+        entry = MagicMock()
+        entry.options = {
+            CONF_DARK_LUX_THRESHOLD: threshold,
+            CONF_USE_SUN_ELEVATION: use_sun,
+        }
+        area_manager._config_entry = entry
+
+        states = {
+            "sun.sun": State(
+                "sun.sun",
+                "above_horizon" if sun > 0 else "below_horizon",
+                attributes={"elevation": sun},
+            ),
+        }
+        if lux is not None:
+            states["sensor.living_room_illuminance"] = State(
+                "sensor.living_room_illuminance",
+                str(lux),
+                attributes={"device_class": "illuminance"},
+            )
+        hass.states.get = MagicMock(side_effect=states.get)
+
+    @pytest.mark.parametrize(
+        ("area_id", "lux", "sun", "use_sun", "expected"),
+        [
+            pytest.param("living_room", 30, 1, True, True, id="sun-below-3"),
+            pytest.param("living_room", 30, 10, True, False, id="lux-and-sun-high"),
+            pytest.param("living_room", 10, 10, True, True, id="lux-below-threshold"),
+            pytest.param("living_room", 30, 1, False, False, id="sun-option-off"),
+            pytest.param("bedroom", None, 1, True, True, id="no-sensor-sun-below-3"),
+            pytest.param("bedroom", None, 10, True, False, id="no-sensor-sun-high"),
+            pytest.param("bedroom", None, 1, False, False, id="no-sensor-option-off"),
+            pytest.param(
+                "bedroom", None, -10, False, False, id="no-sensor-option-off-night"
+            ),
+        ],
+    )
+    def test_is_dark_follows_the_promise(
+        self, area_manager, hass, area_id, lux, sun, use_sun, expected
+    ):
+        """Threshold 20 lx; each case is one sentence of the promise."""
+        self._configure(
+            area_manager, hass, lux=lux, sun=sun, threshold=20, use_sun=use_sun
+        )
+
+        result = area_manager.get_area_environmental_state(area_id)
+
+        assert result["is_dark"] is expected
+
+    async def test_lighting_condition_uses_the_option_not_the_cloud(
+        self, area_manager, hass
+    ):
+        """The lighting condition path reads the option and never the insight."""
+        insights = MagicMock()
+        insights.get_insight = MagicMock(return_value={"value": {"threshold": 20.0}})
+        area_manager._insights_manager = insights
+        self._configure(area_manager, hass, lux=30, sun=10, threshold=50, use_sun=False)
+        evaluator = ConditionEvaluator(hass, EntityResolver(hass), None, area_manager)
+
+        result = await evaluator.evaluate_conditions(
+            [
+                {
+                    "condition": "area_state",
+                    "area_id": "living_room",
+                    "attribute": "is_dark",
+                }
+            ],
+            "living_room",
+        )
+
+        assert result is True
+        insights.get_insight.assert_not_called()
+
+    def test_activity_sensor_is_dark_uses_the_option(self, area_manager, hass):
+        """The activity entity's is_dark matches the lighting decision."""
+        insights = MagicMock()
+        insights.get_insight = MagicMock(return_value={"value": {"threshold": 20.0}})
+        insights.get_all_insights_for_area = MagicMock(return_value={})
+        area_manager._insights_manager = insights
+        self._configure(area_manager, hass, lux=30, sun=10, threshold=50, use_sun=False)
+        coordinator = MagicMock()
+        coordinator.instance_id = "instance-1"
+        coordinator.data = {}
+        coordinator.active_presence_entities = {}
+        tracker = MagicMock()
+        tracker.get_activity = MagicMock(return_value="occupied")
+        tracker.get_time_until_state_loss = MagicMock(return_value=None)
+        tracker.get_configured_timeouts = MagicMock(return_value={})
+        entry = MagicMock()
+        entry.entry_id = "entry-1"
+
+        sensor = LinusAreaContextSensor(
+            coordinator,
+            area_manager,
+            tracker,
+            insights,
+            None,
+            "living_room",
+            "Living Room",
+            entry,
+        )
+
+        assert sensor.extra_state_attributes["is_dark"] is True
+        insights.get_insight.assert_not_called()
 
 
 class TestAreaManagerAreaQueries:

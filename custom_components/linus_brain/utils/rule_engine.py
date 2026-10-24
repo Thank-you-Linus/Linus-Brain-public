@@ -381,7 +381,8 @@ class RuleEngine:
         Get current environmental state for an area.
 
         Uses area_manager.get_area_environmental_state() to compute:
-        - is_dark: True if illuminance < 20 lux or sun elevation < 3°
+        - is_dark: True if illuminance < darkness threshold (option, default
+          20 lx) or sun elevation < 3° (sun only with the sun elevation option)
 
         Args:
             area_id: Area ID

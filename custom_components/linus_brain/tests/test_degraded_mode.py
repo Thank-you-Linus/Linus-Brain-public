@@ -24,6 +24,7 @@ Key responsibilities:
 """
 
 import importlib
+import inspect
 import json
 import logging
 import re
@@ -41,6 +42,7 @@ from homeassistant.const import EVENT_CALL_SERVICE, EVENT_STATE_CHANGED
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -49,8 +51,12 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from ..const import (
+    CONF_CONTRACT_ACCEPTED,
+    CONF_CONTRACT_ACCEPTED_AT,
+    CONF_CONTRACT_VERSION,
     CONF_SUPABASE_KEY,
     CONF_SUPABASE_URL,
+    CONTRACT_VERSION,
     DOMAIN,
     RECOVERY_PROBE_INTERVAL,
 )
@@ -444,25 +450,27 @@ def degraded_hass(
     return hass
 
 
-@pytest.fixture
-def config_entry(degraded_hass: HomeAssistant) -> MockConfigEntry:
-    """The integration's config entry, registered but not yet set up."""
+def _register_entry(
+    hass: HomeAssistant, extra_data: dict[str, Any] | None = None
+) -> MockConfigEntry:
+    """Register the integration's config entry, not yet set up."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
             CONF_SUPABASE_URL: "https://example.supabase.co",
             CONF_SUPABASE_KEY: "fake-key",
+            **(extra_data or {}),
         },
         options={},
     )
-    entry.add_to_hass(degraded_hass)
+    entry.add_to_hass(hass)
 
     # The rule engine looks the feature switch up as
     # switch.linus_brain_feature_automatic_lighting_<area>. On a fresh install
     # the pinned Home Assistant derives another id from the device and entity
     # names and the entity-id migration only renames it at the next setup, so
     # the switch is registered under its settled id, as on an existing install.
-    er.async_get(degraded_hass).async_get_or_create(
+    er.async_get(hass).async_get_or_create(
         "switch",
         DOMAIN,
         FEATURE_SWITCH_UNIQUE_ID,
@@ -470,6 +478,12 @@ def config_entry(degraded_hass: HomeAssistant) -> MockConfigEntry:
         config_entry=entry,
     )
     return entry
+
+
+@pytest.fixture
+def config_entry(degraded_hass: HomeAssistant) -> MockConfigEntry:
+    """The integration's config entry, registered but not yet set up."""
+    return _register_entry(degraded_hass)
 
 
 @pytest.fixture
@@ -1088,6 +1102,72 @@ class TestCloudRecovery:
         assert insights.is_stale() is False
         assert _cloud_health(degraded_hass).attributes["is_degraded"] is False
         assert_no_unexpected_errors()
+
+
+# ---------------------------------------------------------------------------
+# Learning phase reminder with the database down
+# ---------------------------------------------------------------------------
+
+
+class TestLearningPhaseReminderCloudDown:
+    """
+    The learning phase reminder of a freshly consented entry, cloud down.
+
+    The reminder is raised before any cloud I/O: setup still completes, the
+    issue is there, and no unexpected ERROR is logged.
+    """
+
+    pytestmark = pytest.mark.parametrize("failure_mode", FAILURE_MODES)
+
+    @pytest.fixture
+    def config_entry(self, degraded_hass: HomeAssistant) -> MockConfigEntry:
+        """An entry whose trust contract was accepted just now."""
+        return _register_entry(
+            degraded_hass,
+            {
+                CONF_CONTRACT_ACCEPTED: True,
+                CONF_CONTRACT_VERSION: CONTRACT_VERSION,
+                CONF_CONTRACT_ACCEPTED_AT: dt_util.utcnow().isoformat(),
+            },
+        )
+
+    async def test_reminder_is_shown_and_setup_succeeds(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        assert_no_unexpected_errors,
+        failure_mode,
+    ):
+        """Setup returns True and the learning phase issue is raised."""
+        result = await setup_entry(failure_mode)
+
+        assert result is True
+        assert config_entry.state is ConfigEntryState.LOADED
+        assert fake_cloud.count(failure_mode) >= 1
+        assert fake_cloud.count("ok") == 0
+
+        learning_phase = _integration_module("utils.learning_phase")
+        issue = ir.async_get(degraded_hass).async_get_issue(
+            DOMAIN, learning_phase.learning_phase_issue_id(config_entry)
+        )
+        assert issue is not None
+        assert issue.translation_key == "learning_phase"
+
+        assert_no_unexpected_errors()
+
+
+class TestLearningPhaseReminderIsSynchronous:
+    """The reminder setup never waits on anything, whatever the cloud does."""
+
+    def test_setup_of_the_reminder_is_not_a_coroutine(self):
+        """The reminder cannot delay the setup: it is a plain callback."""
+        learning_phase = _integration_module("utils.learning_phase")
+
+        assert not inspect.iscoroutinefunction(
+            learning_phase.async_setup_learning_phase
+        )
 
 
 # ---------------------------------------------------------------------------

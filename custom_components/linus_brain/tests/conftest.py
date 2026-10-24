@@ -3,6 +3,7 @@ Pytest configuration and fixtures for Linus Brain tests.
 """
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -16,6 +17,24 @@ from ..const import CONF_SUPABASE_KEY, CONF_SUPABASE_URL, DOMAIN
 
 # Import pytest-homeassistant-custom-component plugin fixtures
 pytest_plugins = ["pytest_homeassistant_custom_component"]
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture
+def expose_repo_integration(enable_custom_integrations: None) -> None:
+    """
+    Make Home Assistant's loader find this repository's integration.
+
+    pytest-homeassistant-custom-component ships its own `custom_components`
+    package, which shadows the repository one; its path is extended so that
+    `linus_brain` is discovered.
+    """
+    import custom_components
+
+    root = str(REPO_ROOT / "custom_components")
+    if root not in custom_components.__path__:
+        custom_components.__path__.append(root)
 
 
 @pytest.fixture
