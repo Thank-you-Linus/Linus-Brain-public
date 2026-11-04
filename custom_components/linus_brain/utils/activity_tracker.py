@@ -176,7 +176,9 @@ class ActivityTracker:
         """
         if area_id in self._timeout_tasks:
             task = self._timeout_tasks[area_id]
-            if not task.done():
+            # _timeout_handler reschedules from inside its own task: cancelling it
+            # would kill the rule evaluation it is about to run for the new activity
+            if not task.done() and task is not asyncio.current_task():
                 task.cancel()
                 current_activity = self._area_states.get(area_id, {}).get(
                     "activity", "unknown"
@@ -643,6 +645,18 @@ class ActivityTracker:
             datetime.now().astimezone() - state["activity_start"]
         ).total_seconds()
         return duration
+
+    def get_activity_start(self, area_id: str) -> datetime | None:
+        """
+        Get when the area entered its current activity.
+
+        Args:
+            area_id: The area ID
+
+        Returns:
+            Entry time, or None if the area has no tracked activity
+        """
+        return self._area_states.get(area_id, {}).get("activity_start")
 
     def get_time_until_state_loss(self, area_id: str) -> float | None:
         """

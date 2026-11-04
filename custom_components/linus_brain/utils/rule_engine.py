@@ -84,6 +84,10 @@ class RuleEngine:
         self._debounce_tasks: dict[str, asyncio.Task] = {}
         self._last_actions: dict[str, dict[str, Any]] = {}
 
+        # Entry into a transition state whose actions already ran (once per entry)
+        # Format: {area_id: activity_start}
+        self._transition_runs: dict[str, datetime] = {}
+
         # Environmental state tracking for transition detection
         # Format: {area_id: {"is_dark": bool}}
         self._previous_env_state: dict[str, dict[str, bool]] = {}
@@ -773,14 +777,27 @@ class RuleEngine:
                 # Check cooldown for "enter" actions
                 # For environmental triggers, use configurable environmental_check_interval
                 # For activity triggers, use fixed COOLDOWN_SECONDS
-                # SPECIAL CASE: Bypass cooldown when transitioning from transition state (inactive) to active state
+                # A transition state acts once per entry: a relative action (dim by 10%)
+                # would otherwise add up on every re-evaluation until the next state
+                transition_entry = (
+                    self.activity_tracker.get_activity_start(area_id)
+                    if self._is_transition_state(current_activity)
+                    else None
+                )
+                if (
+                    transition_entry is not None
+                    and self._transition_runs.get(area_id) == transition_entry
+                ):
+                    _LOGGER.debug(
+                        f"Rule {area_id}:{current_activity} already ran for this entry, skipping"
+                    )
+                    return
+
+                # SPECIAL CASE: Bypass cooldown when leaving a transition state (inactive)
                 # This ensures lights turn on when movement is re-detected after inactivity
                 bypass_cooldown = (
-                    previous_activity
-                    and self.activity_tracker
-                    and self.activity_tracker._activities.get(
-                        previous_activity, {}
-                    ).get("is_transition_state", False)
+                    previous_activity != current_activity
+                    and self._is_transition_state(previous_activity)
                 )
 
                 if is_environmental:
@@ -816,6 +833,10 @@ class RuleEngine:
                 # before the exit timeout expires
                 if is_environmental:
                     self._cancel_exit_action_timeout(area_id)
+
+                # Claimed before the await: an evaluation can start during the service call
+                if transition_entry is not None:
+                    self._transition_runs[area_id] = transition_entry
 
                 success = await self.action_executor.execute_actions(
                     actions,
@@ -855,6 +876,12 @@ class RuleEngine:
                         _LOGGER.debug(f"Updated last_rule tracking for {area_id}")
                 else:
                     self._stats["failed_executions"] += 1
+                    # Failed: the next evaluation of this entry may try again
+                    if (
+                        transition_entry is not None
+                        and self._transition_runs.get(area_id) == transition_entry
+                    ):
+                        del self._transition_runs[area_id]
 
             else:
                 _LOGGER.debug(
@@ -934,6 +961,13 @@ class RuleEngine:
                 f"Error evaluating app {app_id} for {area_id}:{current_activity}: {err}"
             )
             self._stats["failed_executions"] += 1
+
+    def _is_transition_state(self, activity_id: str | None) -> bool:
+        """Tell whether an activity is a transition state (e.g. inactive)."""
+        if not activity_id or not self.activity_tracker:
+            return False
+        activity = self.activity_tracker._activities.get(activity_id, {})
+        return activity.get("is_transition_state", False) is True
 
     def _check_cooldown(self, area_id: str, activity_type: str | None = None) -> bool:
         """

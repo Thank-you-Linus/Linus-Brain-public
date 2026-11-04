@@ -8,6 +8,8 @@ Supports light control, scene activation, and generic service calls.
 import logging
 from typing import Any
 
+from homeassistant.components.light import ColorMode
+from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
@@ -138,6 +140,18 @@ class ActionExecutor:
                 f"Filtered entities: {len(filtered_entities)} in state '{required_state}'"
             )
 
+        # HA turns a negative step on a light without brightness into a turn_off
+        if (
+            domain == "light"
+            and service_name == "turn_on"
+            and self._is_brightness_decrease(service_data)
+        ):
+            dimmable = self._drop_non_dimmable(service_data.get("entity_id", []))
+            if not dimmable:
+                _LOGGER.debug("Skipping brightness decrease: no dimmable light")
+                return
+            service_data["entity_id"] = dimmable
+
         _LOGGER.debug(
             f"Calling service {domain}.{service_name} with data: {service_data}"
         )
@@ -192,7 +206,7 @@ class ActionExecutor:
             return action
 
         resolved_action = action.copy()
-        resolved_action["entity_id"] = entity_ids
+        resolved_action["entity_id"] = self._drop_redundant_groups(entity_ids)
 
         del resolved_action["domain"]
         if "area" in resolved_action:
@@ -201,6 +215,69 @@ class ActionExecutor:
         _LOGGER.debug(f"Resolved action: domain={domain} → entity_id={entity_ids}")
 
         return resolved_action
+
+    def _drop_redundant_groups(self, entity_ids: list[str] | str) -> list[str]:
+        """
+        Remove groups whose members are all targeted already.
+
+        An area resolves to its lights and to the Linus Dashboard group holding
+        them: a group receiving a relative step sends every member the group's
+        average, which overrides the step each member just received, and relights
+        an on/off member the step was keeping away from.
+
+        Args:
+            entity_ids: Single entity_id or list of resolved entity_ids
+
+        Returns:
+            The entity_ids without the groups they already cover
+        """
+        if isinstance(entity_ids, str):
+            entity_ids = [entity_ids]
+
+        targeted = set(entity_ids)
+        kept = []
+        for entity_id in entity_ids:
+            state = self.hass.states.get(entity_id)
+            members = state.attributes.get(ATTR_ENTITY_ID) if state else None
+            if (
+                isinstance(members, list | tuple | set | frozenset)
+                and members
+                and targeted.issuperset(members)
+            ):
+                continue
+            kept.append(entity_id)
+        return kept
+
+    @staticmethod
+    def _is_brightness_decrease(service_data: dict[str, Any]) -> bool:
+        """Tell whether a light.turn_on call lowers brightness by a relative step."""
+        return any(
+            isinstance(step := service_data.get(key), int | float) and step < 0
+            for key in ("brightness_step", "brightness_step_pct")
+        )
+
+    def _drop_non_dimmable(self, entity_ids: list[str] | str) -> list[str]:
+        """
+        Remove lights that can only be switched on or off.
+
+        Args:
+            entity_ids: Single entity_id or list of entity_ids
+
+        Returns:
+            List of entity_ids able to change brightness
+        """
+        if isinstance(entity_ids, str):
+            entity_ids = [entity_ids]
+
+        kept = []
+        for entity_id in entity_ids:
+            state = self.hass.states.get(entity_id)
+            modes = state.attributes.get("supported_color_modes") if state else None
+            if modes and set(modes) == {ColorMode.ONOFF}:
+                _LOGGER.debug(f"Not dimming {entity_id}: on/off light")
+                continue
+            kept.append(entity_id)
+        return kept
 
     def _parse_service(self, service: str) -> tuple[str, str]:
         """
