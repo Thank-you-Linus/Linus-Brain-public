@@ -171,7 +171,7 @@ class AppStorage:
             inactive_timeout: Timeout in seconds for 'inactive' activity (from movement)
             occupied_threshold: Duration threshold in seconds for 'occupied' activity
             occupied_inactive_timeout: Timeout in seconds for 'inactive' from 'occupied'
-            environmental_check_interval: Interval in seconds between environmental state checks
+            environmental_check_interval: Minimum seconds between two turn-ons caused by darkness
         """
         self.apply_config_overrides(
             inactive_timeout,
@@ -200,7 +200,7 @@ class AppStorage:
             inactive_timeout: Timeout in seconds for 'inactive' activity (from movement)
             occupied_threshold: Duration threshold in seconds for 'occupied' activity
             occupied_inactive_timeout: Timeout in seconds for 'inactive' from 'occupied'
-            environmental_check_interval: Interval in seconds between environmental state checks
+            environmental_check_interval: Minimum seconds between two turn-ons caused by darkness
         """
         activities = self._data.get("activities", {})
 

@@ -9,7 +9,10 @@ Tests the area management logic including:
 - Entity queries by area
 """
 
-from unittest.mock import MagicMock, PropertyMock
+import asyncio
+import copy
+from datetime import timedelta
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from homeassistant.core import State
@@ -17,11 +20,19 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from ..const import CONF_DARK_LUX_THRESHOLD, CONF_USE_SUN_ELEVATION
-from ..sensor import LinusAreaContextSensor
+from ..const import (
+    BRIGHT_MARGIN_LUX,
+    BRIGHT_OFF_SETTLE_SECONDS,
+    CONF_DARK_LUX_THRESHOLD,
+    CONF_USE_SUN_ELEVATION,
+    DEFAULT_AUTOLIGHT_APP,
+)
+from ..sensor import LinusAreaContextSensor, LinusInsightSensor
+from ..utils import rule_engine as rule_engine_module
 from ..utils.area_manager import AreaManager
 from ..utils.condition_evaluator import ConditionEvaluator
 from ..utils.entity_resolver import EntityResolver
+from ..utils.rule_engine import RuleEngine
 
 
 @pytest.fixture
@@ -494,8 +505,9 @@ class TestDarknessDecisionMatchesPromise:
     """The darkness decision is the one PROMESSE.md / PROMISE.md describe.
 
     Called like the lighting callers do (no instance_id): an area with an
-    illuminance sensor is dark below the darkness threshold option, or when the
-    sun is under 3 degrees if the sun elevation option is on; an area without
+    illuminance sensor is dark below the darkness threshold option (and bright
+    again only above that threshold + 130 lx, see TestDarkStateDeadBand), or when
+    the sun is under 3 degrees if the sun elevation option is on; an area without
     one depends on the sun alone, and is never dark with the option off.
     """
 
@@ -508,8 +520,13 @@ class TestDarknessDecisionMatchesPromise:
         sun: float,
         threshold: float,
         use_sun: bool,
+        light: str | None = None,
     ) -> None:
-        """Set the options and the illuminance / sun states."""
+        """Set the options and the illuminance / sun states.
+
+        ``light`` is the state of every light of the registry; None leaves them
+        without a state, so the areas have no light at all.
+        """
         entry = MagicMock()
         entry.options = {
             CONF_DARK_LUX_THRESHOLD: threshold,
@@ -530,6 +547,9 @@ class TestDarknessDecisionMatchesPromise:
                 str(lux),
                 attributes={"device_class": "illuminance"},
             )
+        if light is not None:
+            for entity_id in ("light.living_room", "light.bedroom", "light.kitchen"):
+                states[entity_id] = State(entity_id, light)
         hass.states.get = MagicMock(side_effect=states.get)
 
     @pytest.mark.parametrize(
@@ -614,6 +634,961 @@ class TestDarknessDecisionMatchesPromise:
 
         assert sensor.extra_state_attributes["is_dark"] is True
         insights.get_insight.assert_not_called()
+
+
+def _read(area_manager, hass, lux, *, threshold=20, area_id="living_room", light="on"):
+    """Configure one illuminance reading (sun ignored) and return the state.
+
+    The lights are on by default: the dead band applies only then.
+    """
+    TestDarknessDecisionMatchesPromise._configure(
+        area_manager,
+        hass,
+        lux=lux,
+        sun=10,
+        threshold=threshold,
+        use_sun=False,
+        light=light,
+    )
+    return area_manager.get_area_environmental_state(area_id)
+
+
+class TestDarkStateDeadBand:
+    """The dark state keeps a memory between two limits (issue #4).
+
+    While a light of the area is on: dark below the darkness threshold, bright
+    only above that threshold + BRIGHT_MARGIN_LUX, unchanged in between, and kept
+    per area: the lamps' own light reaching the sensor cannot flip it back and
+    forth.
+    """
+
+    def test_margin_is_130_lux(self):
+        """An internal constant, not an option: 150 lx with the default 20 lx."""
+        assert BRIGHT_MARGIN_LUX == 130
+
+    @pytest.mark.parametrize(
+        ("lux", "expected"),
+        [
+            pytest.param(10, True, id="below-dark-threshold"),
+            pytest.param(20, False, id="at-dark-threshold"),
+            pytest.param(100, False, id="inside-band"),
+            pytest.param(150, False, id="at-bright-threshold"),
+            pytest.param(200, False, id="above-bright-threshold"),
+        ],
+    )
+    def test_first_reading(self, area_manager, hass, lux, expected):
+        """With no memory yet, only a reading below the threshold is dark."""
+        assert _read(area_manager, hass, lux)["is_dark"] is expected
+
+    def test_state_is_kept_inside_the_band(self, area_manager, hass):
+        """Inside the band the previous state stays, in both directions."""
+        readings = [
+            (10, True),
+            (100, True),
+            (150, True),
+            (151, False),
+            (100, False),
+            (20, False),
+            (19, True),
+        ]
+
+        observed = [
+            (lux, _read(area_manager, hass, lux)["is_dark"]) for lux, _ in readings
+        ]
+
+        assert observed == readings
+
+    def test_limits_follow_the_option(self, area_manager, hass):
+        """The bright limit is the option + 130 lx, and both are returned."""
+        result = _read(area_manager, hass, 10, threshold=50)
+
+        assert result["dark_threshold"] == 50
+        assert result["bright_threshold"] == 180
+        assert _read(area_manager, hass, 180, threshold=50)["is_dark"] is True
+        assert _read(area_manager, hass, 181, threshold=50)["is_dark"] is False
+
+    def test_memory_is_per_area(self, area_manager, hass, monkeypatch):
+        """The same reading inside the band keeps each area in its own state."""
+        lux = {"living_room": 10.0, "kitchen": 100.0}
+        TestDarknessDecisionMatchesPromise._configure(
+            area_manager,
+            hass,
+            lux=None,
+            sun=10,
+            threshold=20,
+            use_sun=False,
+            light="on",
+        )
+        monkeypatch.setattr(
+            area_manager, "get_area_illuminance", lambda area_id: lux[area_id]
+        )
+
+        assert area_manager.get_area_environmental_state("living_room")["is_dark"]
+        assert not area_manager.get_area_environmental_state("kitchen")["is_dark"]
+
+        lux["living_room"] = 100.0  # both areas inside the band now
+
+        assert area_manager.get_area_environmental_state("living_room")["is_dark"]
+        assert not area_manager.get_area_environmental_state("kitchen")["is_dark"]
+
+
+class TestDarkStateWithEveryLightOff:
+    """No light on, no lamp can light the sensor: one threshold (2026-11-09).
+
+    Julien's decision on issue #4: the dead band applies only while at least one
+    light of the area is on. With every light off, is_dark is reading < dark
+    threshold, the behaviour before the band, and the memory follows it.
+    """
+
+    @pytest.mark.parametrize("lux", [30, 60, 120])
+    def test_dim_room_with_the_lights_off_is_not_dark(self, area_manager, hass, lux):
+        """A dim room at 30-120 lx is not dark, even after a dark reading."""
+        assert _read(area_manager, hass, 10, light="off")["is_dark"] is True
+
+        assert _read(area_manager, hass, lux, light="off")["is_dark"] is False
+
+    @pytest.mark.parametrize("lux", [30, 60, 120])
+    def test_same_reading_with_a_light_on_stays_dark(self, area_manager, hass, lux):
+        """The same reading with a light on is the lamps: the area stays dark."""
+        assert _read(area_manager, hass, 10, light="on")["is_dark"] is True
+
+        assert _read(area_manager, hass, lux, light="on")["is_dark"] is True
+
+    @pytest.mark.parametrize("state", ["off", "unavailable", "unknown"])
+    def test_a_light_that_is_not_on_counts_as_off(self, area_manager, hass, state):
+        """An unavailable light cannot be trusted to light the sensor."""
+        _read(area_manager, hass, 10, light=state)
+
+        result = _read(area_manager, hass, 100, light=state)
+
+        assert result["is_dark"] is False
+        assert result["bright_threshold"] == result["dark_threshold"] == 20
+
+    def test_lights_off_update_the_memory(self, area_manager, hass):
+        """The single threshold writes the remembered state the band then keeps."""
+        assert _read(area_manager, hass, 10, light="on")["is_dark"] is True
+        assert _read(area_manager, hass, 100, light="on")["is_dark"] is True
+
+        # Every light off: 100 lx is the room itself, not dark, and remembered
+        assert _read(area_manager, hass, 100, light="off")["is_dark"] is False
+        # A light back on inside the band keeps that remembered state
+        assert _read(area_manager, hass, 100, light="on")["is_dark"] is False
+
+    def test_limits_show_the_band_only_with_a_light_on(self, area_manager, hass):
+        """bright_threshold is the applied limit: the threshold alone, lights off."""
+        assert _read(area_manager, hass, 100, light="on")["bright_threshold"] == 150
+        assert _read(area_manager, hass, 100, light="off")["bright_threshold"] == 20
+
+    def test_area_without_light_uses_one_threshold(self, area_manager, hass):
+        """An area with no light entity at all behaves as before the band."""
+        _read(area_manager, hass, 10, light=None)
+
+        assert _read(area_manager, hass, 100, light=None)["is_dark"] is False
+
+
+class TestBrightOffSuspension:
+    """Brightness stops turning the lights off until the area is empty (issue #4)."""
+
+    def test_suspension_forces_dark_until_released(self, area_manager, hass):
+        """Suspended, any reading is dark; released, the dead band decides again."""
+        assert _read(area_manager, hass, 10)["bright_off_suspended"] is False
+
+        area_manager.suspend_bright_off("living_room")
+        result = _read(area_manager, hass, 500)
+
+        assert result["is_dark"] is True
+        assert result["bright_off_suspended"] is True
+        assert area_manager.is_bright_off_suspended("living_room")
+
+        area_manager.release_bright_off_suspension("living_room")
+
+        assert not area_manager.is_bright_off_suspended("living_room")
+        # Still dark inside the band: the suspension left the area dark
+        assert _read(area_manager, hass, 100)["is_dark"] is True
+        result = _read(area_manager, hass, 500)
+        assert result["is_dark"] is False
+        assert result["bright_off_suspended"] is False
+
+    def test_suspension_holds_only_while_a_light_is_on(self, area_manager, hass):
+        """Every light off: no lamp lights the sensor, the threshold decides again.
+
+        A suspension says the lamps light the sensor; with every light off (turned
+        off by hand, say) the reading is the room itself, as the 2026-11-09
+        decision has it. The suspension stays, and holds again once a light is on.
+        """
+        area_manager.suspend_bright_off("living_room")
+
+        assert _read(area_manager, hass, 500, light="off")["is_dark"] is False
+        assert _read(area_manager, hass, 10, light="off")["is_dark"] is True
+        assert area_manager.is_bright_off_suspended("living_room")
+        assert _read(area_manager, hass, 500, light="on")["is_dark"] is True
+
+    def test_suspension_is_per_area(self, area_manager):
+        """Suspending one area leaves the others alone."""
+        area_manager.suspend_bright_off("living_room")
+
+        assert area_manager.is_bright_off_suspended("living_room")
+        assert not area_manager.is_bright_off_suspended("kitchen")
+
+    def test_release_without_suspension_is_harmless(self, area_manager):
+        """An empty area that was never suspended releases nothing."""
+        area_manager.release_bright_off_suspension("living_room")
+
+        assert not area_manager.is_bright_off_suspended("living_room")
+
+
+class TestActivitySensorDarkStateAttributes:
+    """The activity sensor shows the applied limits and the suspension (issue #4)."""
+
+    def test_attributes_show_the_limits_and_the_suspension(self, area_manager, hass):
+        """dark_threshold, bright_threshold and bright_off_suspended, read-only."""
+        TestDarknessDecisionMatchesPromise._configure(
+            area_manager, hass, lux=30, sun=10, threshold=50, use_sun=False, light="on"
+        )
+        insights = MagicMock()
+        insights.get_all_insights_for_area = MagicMock(return_value={})
+        coordinator = MagicMock()
+        coordinator.instance_id = "instance-1"
+        coordinator.data = {}
+        coordinator.active_presence_entities = {}
+        tracker = MagicMock()
+        tracker.get_activity = MagicMock(return_value="occupied")
+        tracker.get_time_until_state_loss = MagicMock(return_value=None)
+        tracker.get_configured_timeouts = MagicMock(return_value={})
+        entry = MagicMock()
+        entry.entry_id = "entry-1"
+
+        sensor = LinusAreaContextSensor(
+            coordinator,
+            area_manager,
+            tracker,
+            insights,
+            None,
+            "living_room",
+            "Living Room",
+            entry,
+        )
+
+        attributes = sensor.extra_state_attributes
+        assert attributes["dark_threshold"] == 50
+        assert attributes["bright_threshold"] == 180
+        assert attributes["bright_off_suspended"] is False
+
+        area_manager.suspend_bright_off("living_room")
+        sensor._update_from_activity_tracker()
+
+        assert sensor.extra_state_attributes["bright_off_suspended"] is True
+        assert sensor.extra_state_attributes["is_dark"] is True
+
+        # Every light off: the band does not apply, the limits are one value
+        TestDarknessDecisionMatchesPromise._configure(
+            area_manager, hass, lux=30, sun=10, threshold=50, use_sun=False, light="off"
+        )
+        sensor._update_from_activity_tracker()
+
+        assert sensor.extra_state_attributes["bright_threshold"] == 50
+
+
+class TestDarkThresholdSensorShowsTheAppliedValue:
+    """sensor.linus_brain_dark_threshold_lux_<area> shows what lighting applies.
+
+    Lighting reads the dark_lux_threshold option, never the cloud insight: the
+    sensor showed the insight, a value no decision used (issue #4).
+    """
+
+    @staticmethod
+    def _sensor(area_manager, insight) -> LinusInsightSensor:
+        insights = MagicMock()
+        insights.get_insight = MagicMock(return_value=insight)
+        coordinator = MagicMock()
+        coordinator.instance_id = "instance-1"
+        coordinator.area_manager = area_manager
+        entry = MagicMock()
+        entry.entry_id = "entry-1"
+        return LinusInsightSensor(
+            coordinator,
+            insights,
+            "living_room",
+            "Living Room",
+            "dark_threshold_lux",
+            entry,
+        )
+
+    def test_the_option_not_the_insight(self, area_manager, hass):
+        """Option 50 lx, insight 100 lx: the sensor says 50, like the activity one."""
+        TestDarknessDecisionMatchesPromise._configure(
+            area_manager, hass, lux=30, sun=10, threshold=50, use_sun=False, light="on"
+        )
+        insight = {"value": {"threshold": 100}, "source": "global", "confidence": 0.5}
+
+        sensor = self._sensor(area_manager, insight)
+
+        applied = area_manager.get_area_environmental_state("living_room")
+        assert sensor.native_value == 50
+        assert sensor.native_value == applied["dark_threshold"]
+        assert sensor.available
+        assert sensor.extra_state_attributes["insight_value"] == 100
+        assert sensor.extra_state_attributes["source"] == "global"
+
+    def test_available_without_an_insight(self, area_manager, hass):
+        """No cloud insight: the threshold still applies, the sensor shows it."""
+        TestDarknessDecisionMatchesPromise._configure(
+            area_manager, hass, lux=30, sun=10, threshold=35, use_sun=False
+        )
+
+        sensor = self._sensor(area_manager, None)
+
+        assert sensor.native_value == 35
+        assert sensor.available
+        assert sensor.extra_state_attributes == {"insight_value": None}
+
+
+class _Room:
+    """One area on the real AreaManager: its readings, the sun, and its lights.
+
+    The rule engine's real ActionExecutor resolves the area's lights and calls
+    hass.services.async_call, mocked here to switch the lights of the call: the
+    next reading sees them on or off, as in a real room. Threshold 20 lx.
+    """
+
+    SWITCH_PREFIX = "switch.linus_brain_feature_automatic_lighting_"
+    SENSOR = "sensor.living_room_illuminance"
+
+    def __init__(
+        self,
+        area_manager,
+        hass,
+        *,
+        lux: float | None,
+        sun: float = 10.0,
+        use_sun: bool = False,
+        light: str = "on",
+    ) -> None:
+        self.area_manager = area_manager
+        self.hass = hass
+        self.lux = lux
+        self.sun = sun
+        self.use_sun = use_sun
+        self.light = light
+        self.switch = "on"
+        self.calls: list[str] = []
+        hass.services.async_call = AsyncMock(side_effect=self._service)
+        self.apply()
+
+    async def _service(self, domain, service, data, blocking=False, **kwargs):
+        """A light service switches the area's lights; the others do nothing."""
+        self.calls.append(f"{domain}.{service}")
+        if domain == "light":
+            self.light = "on" if service == "turn_on" else "off"
+            self.apply()
+
+    def apply(self) -> None:
+        """Publish the readings, the lights and the lighting switch to hass."""
+        TestDarknessDecisionMatchesPromise._configure(
+            self.area_manager,
+            self.hass,
+            lux=self.lux,
+            sun=self.sun,
+            threshold=20,
+            use_sun=self.use_sun,
+            light=self.light,
+        )
+        readings = self.hass.states.get.side_effect
+
+        def get_state(entity_id):
+            if entity_id.startswith(self.SWITCH_PREFIX):
+                return State(entity_id, self.switch)
+            return readings(entity_id)
+
+        self.hass.states.get = MagicMock(side_effect=get_state)
+
+    def publish(self, engine, entity_id: str | None = None, **changes) -> None:
+        """A state change of an entity, left to the engine's own timers.
+
+        The event carries the old and new states, as hass fires it: a value
+        repeated by an attribute-only update is not a new reading.
+        """
+        entity_id = entity_id or self.SENSOR
+        old_state = self.hass.states.get(entity_id)
+        for name, value in changes.items():
+            setattr(self, name, value)
+        self.apply()
+        event = MagicMock()
+        event.data = {
+            "entity_id": entity_id,
+            "old_state": old_state,
+            "new_state": self.hass.states.get(entity_id),
+        }
+        engine._async_state_change_handler(event)
+
+    async def reading(self, engine, entity_id: str | None = None, **changes) -> None:
+        """A new reading of an entity: evaluate, then run any exit it scheduled."""
+        self.publish(engine, entity_id, **changes)
+        for tasks in (engine._debounce_tasks, engine._exit_timeout_tasks):
+            pending = [task for task in tasks.values() if not task.done()]
+            if pending:
+                # Bounded: an exit that re-arms with a 0 s delay never ends
+                await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+
+@pytest.fixture
+def make_engine(area_manager, hass, monkeypatch):
+    """Build a rule engine on the real AreaManager, for one area.
+
+    Default automatic lighting app, real condition evaluator and ActionExecutor;
+    someone is moving in the area. The debounce is 0.
+    """
+    monkeypatch.setattr(rule_engine_module, "DEBOUNCE_SECONDS", 0)
+    hass.data = {}
+    engines: list[RuleEngine] = []
+
+    def build(area_id: str) -> RuleEngine:
+        tracker = MagicMock()
+        tracker.async_initialize = AsyncMock()
+        tracker.async_evaluate_activity = AsyncMock(return_value="movement")
+        tracker.get_activity = MagicMock(return_value="movement")
+        tracker._activities = {}
+        storage = MagicMock()
+        storage.get_assignments = MagicMock(
+            return_value={
+                area_id: {
+                    "area_id": area_id,
+                    "app_id": "automatic_lighting",
+                    "enabled": True,
+                }
+            }
+        )
+        storage.get_app = MagicMock(return_value=copy.deepcopy(DEFAULT_AUTOLIGHT_APP))
+        storage._data = {}
+        engines.append(RuleEngine(hass, "entry-1", tracker, storage, area_manager))
+        return engines[-1]
+
+    yield build
+
+    for engine in engines:
+        for task in [
+            *engine._debounce_tasks.values(),
+            *engine._exit_timeout_tasks.values(),
+        ]:
+            task.cancel()
+
+
+class TestBrightnessFlapping:
+    """Issue #4 on a real AreaManager: no off/on loop while the area is occupied.
+
+    The rule engine runs the default automatic lighting app with the real
+    condition evaluator and the real ActionExecutor; only hass's service calls
+    are mocked (see _Room). The exit delay is 0 (``no_exit_delay`` fixture) and
+    so is the debounce.
+    """
+
+    async def test_issue_timeline_never_turns_the_lights_off(
+        self, make_engine, area_manager, hass
+    ):
+        """The example of issue #4: the lamps bring the sensor to 60-64 lx.
+
+        Below the bright limit (150 lx) the area stays dark: no turn-off at all,
+        where the single 20 lx threshold turned the lights off and on every 40 s.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        for lux in (64, 1, 60, 1, 62):
+            await room.reading(engine, lux=lux)
+
+        assert room.calls == []
+        assert area_manager.get_area_environmental_state("living_room")["is_dark"]
+
+    async def test_unchanged_value_is_not_the_first_reading(
+        self, make_engine, area_manager, hass, freezer
+    ):
+        """An event that repeats the last lux leaves the turn-off waiting.
+
+        An attribute-only update (Zigbee2MQTT attributes, a sensor that sends
+        its stale lux with each motion message) fires a state change whose
+        value did not change. It cleared the marker, so the real 1 lx that
+        followed did not suspend, and the lamps turned off again.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()  # dark, lights on, someone moving
+
+        await room.reading(engine, lux=200)  # lamps above 150: exit (0 s), off
+        assert room.calls == ["light.turn_off"]
+        freezer.tick(timedelta(minutes=3))  # a bright reading would count now
+
+        await room.reading(engine, lux=200)  # same value: an attribute changed
+        assert "living_room" in engine._bright_off_pending
+
+        await room.reading(engine, lux=1)  # the real first reading: dark
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert area_manager.is_bright_off_suspended("living_room")
+
+        await room.reading(engine, lux=200)  # the lamps again: they stay on
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+
+    async def test_lamps_fading_out_do_not_defeat_the_self_correction(
+        self, make_engine, area_manager, hass, freezer
+    ):
+        """200 lx, off, then 167 and 90 lx while the lamps go out, then 1 lx.
+
+        Lamps that fade out, a group whose bulbs report one by one, a sensor that
+        reports late: the reading goes down in steps after the call. The first
+        bright step cleared the marker, so the settled 1 lx turned the lights on
+        without a suspension and the next lamps reading turned them off again,
+        every exit delay. Decision of 2026-11-09: within 2 minutes of the end of
+        the call a bright reading does not judge the turn-off; a dark one does.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()  # dark, lights on, someone moving
+
+        await room.reading(engine, lux=200)  # the lamps above 150 lx: off
+        assert room.calls == ["light.turn_off"]
+
+        for lux in (167, 90):  # the lamps going out, lights already off
+            freezer.tick(timedelta(seconds=20))
+            await room.reading(engine, lux=lux)
+            assert "living_room" in engine._bright_off_pending
+        assert room.calls == ["light.turn_off"]
+
+        freezer.tick(timedelta(seconds=20))
+        await room.reading(engine, lux=1)  # settled: the light was the lamps'
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert area_manager.is_bright_off_suspended("living_room")
+        assert engine._bright_off_pending == {}
+
+        for _ in range(3):  # the lamps again, one exit delay after another
+            freezer.tick(timedelta(minutes=6))
+            await room.reading(engine, lux=200)
+            await room.reading(engine, lux=90)
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+
+    async def test_bright_reading_after_the_settle_time_clears_the_marker(
+        self, make_engine, area_manager, hass, freezer
+    ):
+        """Still bright 2 minutes after the call: the turn-off was right.
+
+        A dark reading later in the visit is dusk, not the lamps: an ordinary
+        turn-on, without a suspension.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()  # dark, lights on, someone moving
+
+        await room.reading(engine, lux=200)
+        assert room.calls == ["light.turn_off"]
+        freezer.tick(timedelta(seconds=BRIGHT_OFF_SETTLE_SECONDS + 1))
+
+        await room.reading(engine, lux=90)  # daylight, lights off
+        assert engine._bright_off_pending == {}
+
+        freezer.tick(timedelta(hours=2))
+        await room.reading(engine, lux=5)  # dusk
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert not area_manager.is_bright_off_suspended("living_room")
+
+    async def test_skipped_self_correction_is_used_up(
+        self, make_engine, area_manager, hass
+    ):
+        """The self-correction's evaluation skipped (switch off): no later bypass.
+
+        The flag that lets one turn-on ignore the enter cooldown outlived an
+        evaluation skipped before the turn-on, here because the switch was off.
+        A later dark transition (30 lx for a moment, then 1 lx again) then
+        turned the lights on despite the cooldown.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=40, light="off")
+        await engine.async_initialize()  # bright, lights off, someone moving
+
+        await room.reading(engine, lux=5)  # dusk: on, the enter cooldown starts
+        await room.reading(engine, lux=200)  # the lamps above 150 lx: off
+        assert room.calls == ["light.turn_on", "light.turn_off"]
+
+        room.switch = "off"
+        await room.reading(engine, lux=1)  # the lamps' light: suspended, but skipped
+        assert area_manager.is_bright_off_suspended("living_room")
+        assert engine._self_correction_due == set()
+        assert room.calls == ["light.turn_on", "light.turn_off"]
+
+        room.switch = "on"
+        blocks = engine._stats["cooldown_blocks"]
+        await room.reading(engine, lux=30)  # lights off: bright for a moment
+        await room.reading(engine, lux=1)  # dark transition, within the cooldown
+        assert engine._stats["cooldown_blocks"] == blocks + 1
+        assert room.calls == ["light.turn_on", "light.turn_off"]
+
+    async def test_self_correction_without_transition_is_not_kept(
+        self, make_engine, area_manager, hass
+    ):
+        """Dark through the sun first: the suspending reading has no evaluation.
+
+        The sun turned the lights back on before the dark lux reading came, so
+        that reading suspends the area without a transition, and no evaluation
+        uses the self-correction: it must not wait for a later dark transition.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1, sun=10, use_sun=True)
+        await engine.async_initialize()  # dark, lights on, someone moving
+
+        await room.reading(engine, lux=200)  # the lamps above 150 lx: off
+        await room.reading(engine, "sun.sun", sun=-5)  # dusk through the sun: on
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+
+        await room.reading(engine, lux=1)  # already dark: no transition
+        assert area_manager.is_bright_off_suspended("living_room")
+        assert engine._self_correction_due == set()
+
+    async def test_lamps_above_the_bright_limit_turn_off_once(
+        self, make_engine, area_manager, hass
+    ):
+        """The lamps push the sensor above 150 lx: one off/on, then stable.
+
+        Brightness turns the lights off; the first reading after that is dark, so
+        they come back on and brightness no longer turns them off, whatever the
+        lamps add, until the area is empty.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()  # dark, lights on, someone moving
+
+        await room.reading(engine, lux=200)
+        assert room.calls == ["light.turn_off"]
+        assert room.light == "off"
+
+        await room.reading(engine, lux=1)
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert area_manager.is_bright_off_suspended("living_room")
+
+        # The lamps are back on: inside the band, then above the bright limit
+        for lux in (100, 400, 60, 900):
+            await room.reading(engine, lux=lux)
+
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert engine._exit_timeout_tasks == {}
+
+        # The area empties: the suspension ends, brightness decides again
+        engine.activity_tracker.get_activity.return_value = "empty"
+        engine.activity_tracker.async_evaluate_activity.return_value = "empty"
+        await engine._async_evaluate_and_execute("living_room")
+
+        assert not area_manager.is_bright_off_suspended("living_room")
+        assert not area_manager.get_area_environmental_state("living_room")["is_dark"]
+
+    async def test_sunrise_does_not_turn_off_an_area_without_sensor(
+        self, make_engine, area_manager, hass
+    ):
+        """No illuminance sensor: the sun turns the lights on, never off.
+
+        With closed shutters the sun says nothing about the room; only an empty
+        area turns its lights off.
+        """
+        engine = make_engine("bedroom")
+        room = _Room(area_manager, hass, lux=None, sun=-10, use_sun=True)
+        await engine.async_initialize()
+        assert engine._previous_env_state["bedroom"] == {"is_dark": True}
+
+        await room.reading(engine, "sun.sun", sun=10)
+
+        assert engine._previous_env_state["bedroom"] == {"is_dark": False}
+        assert room.calls == []
+        assert engine._exit_timeout_tasks == {}
+
+    async def test_lights_already_off_are_not_turned_off_for_brightness(
+        self, make_engine, area_manager, hass
+    ):
+        """Lights off by hand in a dark area, then bright: no turn-off, no marker.
+
+        A turn-off of lights already off was still marked, so the next dark
+        reading suspended the area: brightness then never turned the lights off
+        again during the visit, even in full daylight.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=10, light="off")
+        await engine.async_initialize()  # dark, lights off by hand, someone moving
+
+        await room.reading(engine, lux=30)  # 30 lx with every light off: bright
+        assert room.calls == []
+        assert engine._bright_off_pending == {}
+
+        await room.reading(engine, lux=15)  # dark: an ordinary turn-on
+        assert room.calls == ["light.turn_on"]
+        assert not area_manager.is_bright_off_suspended("living_room")
+
+        await room.reading(engine, lux=600)  # full daylight: brightness turns off
+        assert room.calls == ["light.turn_on", "light.turn_off"]
+        assert not area_manager.get_area_environmental_state("living_room")["is_dark"]
+
+
+class TestExitChecksAgainAtExpiry:
+    """The brightness exit looks at the area again before turning off (issue #4).
+
+    Acceptance criterion: in an occupied room, lights turn off once the reading
+    stays above the bright value for the delay. These run the real exit timer and
+    debounce, shortened, on the real AreaManager.
+    """
+
+    @pytest.fixture(autouse=True)
+    def short_timers(self, monkeypatch):
+        """A 0.5 s exit delay; each test sets its own debounce."""
+        monkeypatch.setattr(rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 0.5)
+
+    async def test_dark_just_before_expiry_gives_no_turn_off(
+        self, make_engine, area_manager, hass, monkeypatch
+    ):
+        """A dark reading whose evaluation comes after the expiry still counts.
+
+        Debounce 0.5 s: bright at 0 s, exit scheduled at 0.5 s, due at 1.0 s; dark
+        at 0.8 s, evaluated only at 1.3 s. The exit sees the dark area itself.
+        """
+        monkeypatch.setattr(rule_engine_module, "DEBOUNCE_SECONDS", 0.5)
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        room.publish(engine, lux=200)
+        await asyncio.sleep(0.8)
+        assert "living_room" in engine._exit_timeout_tasks
+        room.publish(engine, lux=1)
+        await asyncio.sleep(0.35)  # past the expiry, before the evaluation
+
+        assert room.calls == []
+        assert engine._exit_timeout_tasks == {}
+
+        await asyncio.sleep(0.4)  # the dark evaluation: lights already on
+        assert "light.turn_off" not in room.calls
+
+    async def test_spike_back_inside_the_band_rearms(
+        self, make_engine, area_manager, hass
+    ):
+        """Above 150 lx, then back to 60-100 lx: no turn-off, one more delay.
+
+        The area stays bright inside the band, so no new became_bright would
+        schedule another exit: the pending one waits again rather than being lost.
+        Once the reading is above the bright limit at expiry, the lights go off.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        room.publish(engine, lux=200)
+        await asyncio.sleep(0.1)
+        first_start = engine._exit_timeout_metadata["living_room"]["start_time"]
+        room.publish(engine, lux=80)
+        await asyncio.sleep(0.6)  # the first expiry, at 80 lx
+
+        assert room.calls == []
+        assert not engine._exit_timeout_tasks["living_room"].done()
+        assert engine._exit_timeout_metadata["living_room"]["start_time"] > first_start
+
+        room.publish(engine, lux=60)
+        await asyncio.sleep(0.5)  # the second expiry, at 60 lx
+        assert room.calls == []
+
+        room.publish(engine, lux=170)
+        await asyncio.sleep(0.6)  # the third expiry, at 170 lx
+
+        assert room.calls == ["light.turn_off"]
+        assert engine._exit_timeout_tasks == {}
+
+    async def test_still_above_the_bright_limit_at_expiry_turns_off(
+        self, make_engine, area_manager, hass
+    ):
+        """The reading stays above 150 lx for the delay: the lights go off."""
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        room.publish(engine, lux=200)
+        await asyncio.sleep(0.3)
+        assert room.calls == []
+        await asyncio.sleep(0.4)
+
+        assert room.calls == ["light.turn_off"]
+
+    async def test_rearming_ends_when_the_area_empties(
+        self, make_engine, area_manager, hass
+    ):
+        """An exit waiting inside the band stops once the area is empty."""
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        room.publish(engine, lux=200)
+        await asyncio.sleep(0.1)
+        room.publish(engine, lux=80)
+        await asyncio.sleep(0.6)
+        assert not engine._exit_timeout_tasks["living_room"].done()
+
+        engine.activity_tracker.get_activity.return_value = "empty"
+        await asyncio.sleep(0.6)
+
+        assert room.calls == []
+        assert engine._exit_timeout_tasks == {}
+
+    @pytest.mark.parametrize(
+        ("activity", "calls"),
+        [
+            pytest.param("occupied", [], id="occupied-no-exit"),
+            pytest.param("inactive", ["light.turn_off"], id="inactive-has-exit"),
+        ],
+    )
+    async def test_activity_at_expiry_needs_an_exit(
+        self, make_engine, area_manager, hass, activity, calls
+    ):
+        """Scheduled in movement, due in another activity: that one decides.
+
+        The default app has no occupied actions: a turn-off there leaves the
+        room dark, since no turn-on for darkness exists in occupied to correct
+        it. Inactive has its own exit, so the lights go off.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        room.publish(engine, lux=200)  # during movement: exit scheduled
+        await asyncio.sleep(0.1)
+        assert "living_room" in engine._exit_timeout_tasks
+        engine.activity_tracker.get_activity.return_value = activity
+        await asyncio.sleep(0.6)
+
+        assert room.calls == calls
+        assert engine._exit_timeout_tasks == {}
+
+    async def test_no_reading_at_expiry_waits_for_one(
+        self, make_engine, area_manager, hass
+    ):
+        """The sensor unavailable at expiry: the sun alone does not turn off.
+
+        Same rule as an area without a sensor. The exit waits one more delay,
+        and turns off once a reading above the bright limit is back.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1, use_sun=True, sun=-5)
+        await engine.async_initialize()
+        await room.reading(engine, "sun.sun", sun=10)  # day; still dark at 1 lx
+
+        room.publish(engine, lux=200)  # bright: exit scheduled
+        await asyncio.sleep(0.1)
+        room.lux = None  # the sensor becomes unavailable
+        room.apply()
+        await asyncio.sleep(0.6)  # past the expiry
+
+        assert room.calls == []
+        assert not engine._exit_timeout_tasks["living_room"].done()
+
+        room.publish(engine, lux=200)  # back, above the bright limit
+        await asyncio.sleep(0.5)  # the next expiry
+
+        assert room.calls == ["light.turn_off"]
+
+    async def test_occupied_room_stays_lit_after_a_dropped_exit(
+        self, make_engine, area_manager, hass
+    ):
+        """Movement, bright, then occupied: lights kept on, nothing to correct."""
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        room.publish(engine, lux=200)
+        await asyncio.sleep(0.1)
+        engine.activity_tracker.get_activity.return_value = "occupied"
+        await asyncio.sleep(0.6)
+        await room.reading(engine, lux=1)
+
+        assert room.calls == []
+        assert room.light == "on"
+        assert engine._bright_off_pending == {}
+        assert not area_manager.is_bright_off_suspended("living_room")
+        assert engine._self_correction_due == set()
+
+
+class TestDefaultConfigEndToEnd:
+    """A day of issue #4 with the default options: the sun and a sensor, 20 lx.
+
+    Real AreaManager and RuleEngine, real exit timer and debounce, shortened;
+    only hass's service calls are mocked (see _Room).
+    """
+
+    DELAY = 0.3
+
+    @pytest.fixture(autouse=True)
+    def short_timers(self, monkeypatch):
+        """A 0.3 s exit delay instead of 5 minutes."""
+        monkeypatch.setattr(
+            rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", self.DELAY
+        )
+
+    async def test_dusk_to_morning_then_self_correction(
+        self, make_engine, area_manager, hass
+    ):
+        """Dusk, lamps at 64 lx, sunrise, exit, 1 lx, back on and suspended.
+
+        At sunrise the lamps alone hold 64 lx, inside the band: the exit waits
+        one more delay at each expiry, and leaves the lights on as long as the
+        reading stays there. It runs once daylight takes the reading above
+        150 lx. The room is then at 1 lx (the light was the lamps'): the first
+        reading after the turn-off is dark, so the lights come back on despite
+        the enter cooldown of the dusk turn-on, and stay on.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=40, sun=10, use_sun=True, light="off")
+        await engine.async_initialize()  # daytime, lights off, someone moving
+
+        await room.reading(engine, "sun.sun", sun=2, lux=25)  # dusk, through the sun
+        assert room.calls == ["light.turn_on"]
+
+        await room.reading(engine, lux=64)  # the lamps
+        assert room.calls == ["light.turn_on"]
+
+        room.publish(engine, "sun.sun", sun=10)  # sunrise
+        await asyncio.sleep(self.DELAY * 1.5)  # the first expiry, at 64 lx
+        assert room.calls == ["light.turn_on"]
+        assert not engine._exit_timeout_tasks["living_room"].done()
+
+        room.publish(engine, lux=170)  # daylight and the lamps
+        await asyncio.sleep(self.DELAY)  # the next expiry
+        assert room.calls == ["light.turn_on", "light.turn_off"]
+        assert engine._exit_timeout_tasks == {}
+
+        assert not engine._check_environmental_cooldown("living_room", "enter")
+        await room.reading(engine, lux=1)
+        assert room.calls == ["light.turn_on", "light.turn_off", "light.turn_on"]
+        assert area_manager.is_bright_off_suspended("living_room")
+
+        for lux in (64, 170, 64):  # the lamps, with or without daylight
+            await room.reading(engine, lux=lux)
+
+        assert room.calls == ["light.turn_on", "light.turn_off", "light.turn_on"]
+        assert engine._exit_timeout_tasks == {}
+
+    async def test_room_bright_without_lamps_stays_off(
+        self, make_engine, area_manager, hass
+    ):
+        """A room at 20-150 lx in daylight: off after the exit, and no loop.
+
+        With every light off the dark threshold alone decides: 25 lx is not
+        dark, so nothing turns the lights back on. These readings come within
+        2 minutes of the call: they do not judge the turn-off, which keeps
+        waiting for a reading that does.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1, sun=-5, use_sun=True, light="on")
+        await engine.async_initialize()  # night, lights on, someone moving
+
+        await room.reading(engine, "sun.sun", sun=10, lux=200)  # morning
+        assert room.calls == ["light.turn_off"]
+
+        for lux in (120, 60, 25, 140, 30, 90):
+            await room.reading(engine, lux=lux)
+
+        assert room.calls == ["light.turn_off"]
+        assert not area_manager.get_area_environmental_state("living_room")["is_dark"]
+        assert not area_manager.is_bright_off_suspended("living_room")
+        assert "living_room" in engine._bright_off_pending
+        assert engine._exit_timeout_tasks == {}
 
 
 class TestAreaManagerAreaQueries:

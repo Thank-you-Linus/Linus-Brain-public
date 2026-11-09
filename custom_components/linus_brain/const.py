@@ -62,7 +62,22 @@ DEFAULT_DARK_THRESHOLD_LUX = (
 DEFAULT_DARK_THRESHOLD_SUN_ELEVATION = (
     3  # Default sun elevation (degrees) below which area is considered dark
 )
-DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL = 30  # Default interval (seconds) between environmental state checks (lux, temperature, etc.)
+# Dead band of the dark state: an area that is dark becomes bright only above
+# dark threshold + this margin (an internal constant, not an option). Between the two limits
+# the state does not change, so the lamps' own light cannot flip it back and forth.
+# Only while a light of the area is on (decision of 2026-11-09): with every light off,
+# the dark threshold alone decides.
+BRIGHT_MARGIN_LUX = 130.0
+# Fixed delay before brightness turns the lights off, whatever the activity's timeout
+ENVIRONMENTAL_EXIT_DELAY_SECONDS = 300
+# After a brightness turn-off call ends, a BRIGHT reading in this time does not judge
+# the turn-off: lamps that fade out, a group whose bulbs report one by one, a sensor
+# that reports late can still show the lamps' light. A DARK reading judges it at any
+# time, until the area is empty (decision of 2026-11-09)
+BRIGHT_OFF_SETTLE_SECONDS = 120
+# Default minimum delay (seconds) between two turn-ons caused by darkness (option
+# environmental_check_interval); turning off for brightness waits the fixed delay above
+DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL = 30
 
 # Cloud recovery (degraded mode -> nominal mode)
 RECOVERY_PROBE_INTERVAL = 60  # Interval (seconds) between cloud availability probes used to detect the return to nominal mode

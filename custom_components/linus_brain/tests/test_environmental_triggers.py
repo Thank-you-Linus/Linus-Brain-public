@@ -6,11 +6,51 @@ even when activity remains constant, for rules with area_state conditions.
 """
 
 import asyncio
+import importlib
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.core import State
 
+from ..const import BRIGHT_OFF_SETTLE_SECONDS, ENVIRONMENTAL_EXIT_DELAY_SECONDS
+from ..utils import rule_engine as rule_engine_module
 from ..utils.rule_engine import RuleEngine
+from .conftest import RULE_ENGINE_MODULES
+
+
+async def _settle(engine: RuleEngine, *, exits: bool = True) -> None:
+    """Run the scheduled evaluations, then the exits they scheduled.
+
+    Meant for a debounce patched to 0 (see ``fast_debounce``); with ``exits``
+    the brightness exits are awaited too, so the exit delay must be short.
+    """
+    task_maps = (
+        (engine._debounce_tasks, engine._exit_timeout_tasks)
+        if exits
+        else (engine._debounce_tasks,)
+    )
+    for tasks in task_maps:
+        pending = [task for task in tasks.values() if not task.done()]
+        if pending:
+            await asyncio.gather(*pending)
+
+
+def _lux_event(old: float, new: float) -> MagicMock:
+    """A new value of the salon's illuminance sensor, as hass fires it."""
+    event = MagicMock()
+    event.data = {
+        "entity_id": "sensor.salon_illuminance",
+        "old_state": State("sensor.salon_illuminance", str(old)),
+        "new_state": State("sensor.salon_illuminance", str(new)),
+    }
+    return event
+
+
+@pytest.fixture
+def fast_debounce(monkeypatch):
+    """Evaluate a state change at once instead of after DEBOUNCE_SECONDS."""
+    monkeypatch.setattr(rule_engine_module, "DEBOUNCE_SECONDS", 0)
 
 
 @pytest.fixture
@@ -808,54 +848,55 @@ class TestEnvironmentalTriggersIntegration:
         assert "enter" in rule_engine._last_environmental_action["salon"]
 
 
+@pytest.fixture
+def autolight_app_with_exit():
+    """Create autolight app config with on_exit actions."""
+    return {
+        "app_id": "autolight",
+        "app_name": "Automatic Lighting",
+        "activity_actions": {
+            "movement": {
+                "conditions": [
+                    {
+                        "condition": "area_state",
+                        "area_id": "current",
+                        "attribute": "is_dark",
+                    }
+                ],
+                "actions": [
+                    {
+                        "service": "light.turn_on",
+                        "domain": "light",
+                        "area": "current",
+                        "data": {"brightness_pct": 100},
+                    }
+                ],
+                "on_exit": [
+                    {
+                        "service": "light.turn_off",
+                        "domain": "light",
+                        "area": "current",
+                    }
+                ],
+                "logic": "and",
+            },
+            "empty": {
+                "conditions": [],
+                "actions": [
+                    {
+                        "service": "light.turn_off",
+                        "domain": "light",
+                        "area": "current",
+                    }
+                ],
+                "logic": "and",
+            },
+        },
+    }
+
+
 class TestEnterExitCooldownSeparation:
     """Test that enter and exit cooldowns are separate and independent."""
-
-    @pytest.fixture
-    def autolight_app_with_exit(self):
-        """Create autolight app config with on_exit actions."""
-        return {
-            "app_id": "autolight",
-            "app_name": "Automatic Lighting",
-            "activity_actions": {
-                "movement": {
-                    "conditions": [
-                        {
-                            "condition": "area_state",
-                            "area_id": "current",
-                            "attribute": "is_dark",
-                        }
-                    ],
-                    "actions": [
-                        {
-                            "service": "light.turn_on",
-                            "domain": "light",
-                            "area": "current",
-                            "data": {"brightness_pct": 100},
-                        }
-                    ],
-                    "on_exit": [
-                        {
-                            "service": "light.turn_off",
-                            "domain": "light",
-                            "area": "current",
-                        }
-                    ],
-                    "logic": "and",
-                },
-                "empty": {
-                    "conditions": [],
-                    "actions": [
-                        {
-                            "service": "light.turn_off",
-                            "domain": "light",
-                            "area": "current",
-                        }
-                    ],
-                    "logic": "and",
-                },
-            },
-        }
 
     @pytest.mark.asyncio
     async def test_enter_and_exit_cooldowns_are_independent(
@@ -942,7 +983,7 @@ class TestEnterExitCooldownSeparation:
         )
 
     @pytest.mark.asyncio
-    async def test_exit_cooldown_prevents_rapid_off_on_off(
+    async def test_dark_again_after_brightness_turn_off_suspends_bright_off(
         self,
         rule_engine,
         mock_hass,
@@ -951,7 +992,18 @@ class TestEnterExitCooldownSeparation:
         autolight_app_with_exit,
         mock_app_storage,
     ):
-        """Test that exit cooldown prevents rapid OFF→ON→OFF cycles."""
+        """OFF for brightness, then dark again at once: ON, and the suspension is set.
+
+        Rewritten for issue #4: this test used to assert that a third transition
+        (OFF again) was blocked by the exit cooldown. Exits no longer consult that
+        cooldown, because a blocked exit was lost. A dark first reading after a
+        turn-off for brightness means the lamps reached the sensor: the rule engine
+        turns them back on and suspends turning off for brightness, which
+        AreaManager enforces by keeping the area dark until it is empty
+        (test_area_manager.py, TestBrightnessFlapping).
+        """
+        # The sensor has a value: each event below is a reading of the area
+        mock_area_manager.get_area_illuminance = MagicMock(return_value=5.0)
 
         # Use app with on_exit actions
         mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
@@ -989,10 +1041,7 @@ class TestEnterExitCooldownSeparation:
             return_value={"is_dark": False}
         )
 
-        event = MagicMock()
-        event.data = {"entity_id": "sensor.salon_illuminance"}
-
-        rule_engine._async_state_change_handler(event)
+        rule_engine._async_state_change_handler(_lux_event(5, 200))
         await asyncio.sleep(2.5)
 
         # Verify lights turned off
@@ -1008,29 +1057,21 @@ class TestEnterExitCooldownSeparation:
             return_value={"is_dark": True}
         )
 
-        rule_engine._async_state_change_handler(event)
+        rule_engine._async_state_change_handler(_lux_event(200, 5))
         await asyncio.sleep(2.5)
 
         # Verify lights turned on (enter action not blocked by exit cooldown)
         assert rule_engine.action_executor.execute_actions.call_count == 1
+        last_actions = rule_engine.action_executor.execute_actions.call_args[0][0]
+        assert last_actions[0]["service"] == "light.turn_on"
         assert "enter" in rule_engine._last_environmental_action["salon"]
 
-        # Reset mock
-        rule_engine.action_executor.execute_actions.reset_mock()
-
-        # Third: dark → bright (turn OFF, should be BLOCKED by exit cooldown)
-        mock_area_manager.get_area_environmental_state = MagicMock(
-            return_value={"is_dark": False}
-        )
-
-        rule_engine._async_state_change_handler(event)
-        await asyncio.sleep(2.5)
-
-        # Verify lights did NOT turn off (blocked by exit cooldown from first transition)
-        rule_engine.action_executor.execute_actions.assert_not_called()
+        # Dark at the first reading after the turn-off: the lamps reached the
+        # sensor, brightness stops turning them off until the area is empty
+        mock_area_manager.suspend_bright_off.assert_called_once_with("salon")
 
     @pytest.mark.asyncio
-    async def test_enter_cooldown_prevents_rapid_on_off_on(
+    async def test_self_correction_turns_lights_back_on_despite_enter_cooldown(
         self,
         rule_engine,
         mock_hass,
@@ -1039,7 +1080,21 @@ class TestEnterExitCooldownSeparation:
         autolight_app_with_exit,
         mock_app_storage,
     ):
-        """Test that enter cooldown prevents rapid ON→OFF→ON cycles."""
+        """ON → OFF for brightness → dark again: back ON, even in the enter cooldown.
+
+        Rewritten for issue #4: this test used to assert that the third step (ON
+        again) was blocked by the enter cooldown. That third step is the
+        self-correction: the area is then suspended, kept dark until it is empty, so
+        a blocked turn-on would leave it dark with the lights off. The mock below
+        keeps the suspension the way AreaManager does.
+        """
+        # The sensor has a value: each event below is a reading of the area
+        mock_area_manager.get_area_illuminance = MagicMock(return_value=5.0)
+        suspended: set[str] = set()
+        mock_area_manager.suspend_bright_off = MagicMock(side_effect=suspended.add)
+        mock_area_manager.is_bright_off_suspended = MagicMock(
+            side_effect=lambda area_id: area_id in suspended
+        )
 
         # Use app with on_exit actions
         mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
@@ -1077,10 +1132,7 @@ class TestEnterExitCooldownSeparation:
             return_value={"is_dark": True}
         )
 
-        event = MagicMock()
-        event.data = {"entity_id": "sensor.salon_illuminance"}
-
-        rule_engine._async_state_change_handler(event)
+        rule_engine._async_state_change_handler(_lux_event(200, 5))
         await asyncio.sleep(2.5)
 
         # Verify lights turned on
@@ -1096,7 +1148,7 @@ class TestEnterExitCooldownSeparation:
             return_value={"is_dark": False}
         )
 
-        rule_engine._async_state_change_handler(event)
+        rule_engine._async_state_change_handler(_lux_event(5, 200))
         await asyncio.sleep(2.5)
 
         # Verify lights turned off (exit action not blocked by enter cooldown)
@@ -1106,16 +1158,21 @@ class TestEnterExitCooldownSeparation:
         # Reset mock
         rule_engine.action_executor.execute_actions.reset_mock()
 
-        # Third: bright → dark (turn ON, should be BLOCKED by enter cooldown)
+        # Third: bright → dark within the enter cooldown of the first ON, at the
+        # first reading after the OFF: the self-correction
+        assert not rule_engine._check_environmental_cooldown("salon", "enter")
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": True}
         )
 
-        rule_engine._async_state_change_handler(event)
+        rule_engine._async_state_change_handler(_lux_event(200, 5))
         await asyncio.sleep(2.5)
 
-        # Verify lights did NOT turn on (blocked by enter cooldown from first transition)
-        rule_engine.action_executor.execute_actions.assert_not_called()
+        # The lights are back on, and the area is suspended
+        assert suspended == {"salon"}
+        assert rule_engine.action_executor.execute_actions.call_count == 1
+        last_actions = rule_engine.action_executor.execute_actions.call_args[0][0]
+        assert last_actions[0]["service"] == "light.turn_on"
 
     @pytest.mark.asyncio
     async def test_cooldown_expires_allows_same_direction_action(
@@ -1271,22 +1328,32 @@ class TestEnterExitCooldownSeparation:
         mock_area_manager,
         autolight_app_with_exit,
         mock_app_storage,
+        monkeypatch,
     ):
         """
-        Test that exit actions are scheduled with timeout instead of executing immediately.
+        Exit actions wait the fixed exit delay, 5 minutes, not the activity timeout.
 
-        When environmental conditions change (dark→bright), exit actions should be
-        scheduled with a timeout matching the activity timeout.
+        Updated for issue #4: the delay used to be the activity's timeout, so a
+        short one (1 s for movement) meant almost no delay. It is now
+        ENVIRONMENTAL_EXIT_DELAY_SECONDS, whatever the activity's timeout (1 s here).
         """
+        # The production delay, instead of the 0 s of the no_exit_delay fixture
+        assert ENVIRONMENTAL_EXIT_DELAY_SECONDS == 300
+        monkeypatch.setattr(
+            rule_engine_module,
+            "ENVIRONMENTAL_EXIT_DELAY_SECONDS",
+            ENVIRONMENTAL_EXIT_DELAY_SECONDS,
+        )
+
         # Use app with on_exit actions
         mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
 
-        # Setup activity tracker with timeout
+        # Setup activity tracker with a short timeout, which the exit ignores
         mock_activity_tracker.get_activity = MagicMock(return_value="movement")
         mock_activity_tracker._activities = {
             "movement": {
                 "activity_id": "movement",
-                "timeout_seconds": 300,  # 5 minute timeout
+                "timeout_seconds": 1,
             }
         }
 
@@ -1326,9 +1393,13 @@ class TestEnterExitCooldownSeparation:
         # (they should be scheduled in timeout)
         assert rule_engine.action_executor.execute_actions.call_count == 0
 
-        # Verify timeout task was created
+        # Verify timeout task was created, with the fixed delay
         assert "salon" in rule_engine._exit_timeout_tasks
         assert not rule_engine._exit_timeout_tasks["salon"].done()
+        assert rule_engine._exit_timeout_metadata["salon"]["duration"] == 300
+        assert rule_engine.get_exit_timeout_remaining("salon") > 290
+
+        rule_engine._cancel_exit_action_timeout("salon")
 
     @pytest.mark.asyncio
     async def test_exit_action_timeout_executes_after_timeout(
@@ -1339,19 +1410,25 @@ class TestEnterExitCooldownSeparation:
         mock_area_manager,
         autolight_app_with_exit,
         mock_app_storage,
+        monkeypatch,
     ):
         """
-        Test that exit actions execute after timeout expires.
+        Test that exit actions execute after the exit delay expires.
+
+        Updated for issue #4: the delay is ENVIRONMENTAL_EXIT_DELAY_SECONDS, shortened
+        to 1 s here; the activity's timeout (10 min below) no longer counts.
         """
+        monkeypatch.setattr(rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 1)
+
         # Use app with on_exit actions
         mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
 
-        # Setup activity tracker with short timeout for testing
+        # Setup activity tracker with a long timeout, which the exit ignores
         mock_activity_tracker.get_activity = MagicMock(return_value="movement")
         mock_activity_tracker._activities = {
             "movement": {
                 "activity_id": "movement",
-                "timeout_seconds": 1,  # 1 second timeout for testing
+                "timeout_seconds": 600,
             }
         }
 
@@ -1408,24 +1485,22 @@ class TestEnterExitCooldownSeparation:
         mock_area_manager,
         autolight_app_with_exit,
         mock_app_storage,
+        monkeypatch,
     ):
         """
         Test that exit action timeout is cancelled when conditions become met again.
 
         Scenario: dark→bright (schedule exit timeout), then bright→dark before timeout
         expires. The pending exit timeout should be cancelled and lights stay on.
+        Updated for issue #4: the delay is ENVIRONMENTAL_EXIT_DELAY_SECONDS (5 s here),
+        no longer the activity's timeout.
         """
+        monkeypatch.setattr(rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 5)
+
         # Use app with on_exit actions
         mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
 
-        # Setup activity tracker with timeout
         mock_activity_tracker.get_activity = MagicMock(return_value="movement")
-        mock_activity_tracker._activities = {
-            "movement": {
-                "activity_id": "movement",
-                "timeout_seconds": 5,  # 5 second timeout
-            }
-        }
 
         # Mock condition evaluator: True when dark, False when bright
         async def mock_conditions(conditions, area_id, logic):
@@ -1489,7 +1564,7 @@ class TestEnterExitCooldownSeparation:
         assert last_call_actions[0]["service"] == "light.turn_on"
 
     @pytest.mark.asyncio
-    async def test_exit_action_no_timeout_executes_immediately(
+    async def test_exit_waits_even_when_activity_has_no_timeout(
         self,
         rule_engine,
         mock_hass,
@@ -1497,12 +1572,17 @@ class TestEnterExitCooldownSeparation:
         mock_area_manager,
         autolight_app_with_exit,
         mock_app_storage,
+        monkeypatch,
     ):
         """
-        Test that exit actions execute immediately when activity has no timeout configured.
+        Exit actions wait the exit delay even when the activity has no timeout.
 
-        This ensures backward compatibility for activities without timeout_seconds.
+        Rewritten for issue #4: this test used to assert that an activity without
+        timeout_seconds turned the lights off at once. The delay no longer comes
+        from the activity: it is ENVIRONMENTAL_EXIT_DELAY_SECONDS (1 s here).
         """
+        monkeypatch.setattr(rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 1)
+
         # Use app with on_exit actions
         mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
 
@@ -1536,7 +1616,7 @@ class TestEnterExitCooldownSeparation:
 
         await rule_engine.async_initialize()
 
-        # Transition: dark → bright (should execute immediately, no timeout)
+        # Transition: dark → bright (exit scheduled, despite no activity timeout)
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": False}
         )
@@ -1547,8 +1627,527 @@ class TestEnterExitCooldownSeparation:
         rule_engine._async_state_change_handler(event)
         await asyncio.sleep(2.5)  # Wait for debounce
 
-        # Verify exit actions were executed immediately
-        assert rule_engine.action_executor.execute_actions.call_count == 1
+        # Not executed at once: the exit waits its delay
+        assert rule_engine.action_executor.execute_actions.call_count == 0
+        assert "salon" in rule_engine._exit_timeout_tasks
 
-        # Verify no timeout task was created
+        await asyncio.sleep(1.5)
+
+        # Executed once the delay is over
+        assert rule_engine.action_executor.execute_actions.call_count == 1
         assert "salon" not in rule_engine._exit_timeout_tasks
+
+
+class _Salon:
+    """The mocked salon: its dark state, its reading, and its suspension."""
+
+    SENSOR = "sensor.salon_illuminance"
+
+    def __init__(self, engine: RuleEngine) -> None:
+        self.engine = engine
+        self.dark = True
+        # The sensor has a value; None makes it unavailable
+        self.illuminance: float | None = 5.0
+        self.suspended: set[str] = set()
+        self._state = State(self.SENSOR, "5.0")
+        self._readings = 0
+
+    def _event(self) -> MagicMock:
+        """A state change of the sensor, with its old and new states.
+
+        Each reading is a new value (the dark state comes from ``dark``), so
+        each one is a reading of the area; an unavailable sensor is not.
+        """
+        if self.illuminance is None:
+            new_state = State(self.SENSOR, "unavailable")
+        else:
+            self._readings += 1
+            self.illuminance = 5.0 + self._readings
+            new_state = State(self.SENSOR, str(self.illuminance))
+        event = MagicMock()
+        event.data = {
+            "entity_id": self.SENSOR,
+            "old_state": self._state,
+            "new_state": new_state,
+        }
+        self._state = new_state
+        return event
+
+    async def reading(self, *, dark: bool, exits: bool = True) -> None:
+        """Change the dark state through the illuminance sensor, and settle."""
+        self.dark = dark
+        self.engine._async_state_change_handler(self._event())
+        await _settle(self.engine, exits=exits)
+
+    def services(self) -> list[str]:
+        """The services called so far, in order."""
+        return [
+            call.args[0][0]["service"]
+            for call in self.engine.action_executor.execute_actions.call_args_list
+        ]
+
+
+class _SlowTurnOff:
+    """A light.turn_off that suspends until released, like a slow blocking call."""
+
+    def __init__(self, engine: RuleEngine) -> None:
+        self.engine = engine
+        self.release = asyncio.Event()
+        self.running = asyncio.Event()
+        engine.action_executor.execute_actions = AsyncMock(side_effect=self._execute)
+
+    async def _execute(self, actions, area_id, **kwargs) -> bool:
+        if actions[0]["service"] == "light.turn_off":
+            self.running.set()
+            await self.release.wait()
+        return True
+
+    async def started(self) -> None:
+        """Wait until the exit task is inside its turn-off call."""
+        await asyncio.wait_for(self.running.wait(), timeout=1)
+        self.task = self.engine._exit_timeout_tasks["salon"]
+
+
+@pytest.fixture
+async def salon(
+    rule_engine,
+    mock_hass,
+    mock_area_manager,
+    mock_app_storage,
+    autolight_app_with_exit,
+    fast_debounce,
+):
+    """A started engine on a salon that is dark, lights on, someone moving."""
+    mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
+    area = _Salon(rule_engine)
+    mock_area_manager.get_area_environmental_state = MagicMock(
+        side_effect=lambda area_id: {"is_dark": area.dark}
+    )
+    mock_area_manager.get_area_illuminance = MagicMock(
+        side_effect=lambda area_id: area.illuminance
+    )
+    # The suspension kept the way AreaManager keeps it
+    mock_area_manager.suspend_bright_off = MagicMock(side_effect=area.suspended.add)
+    mock_area_manager.release_bright_off_suspension = MagicMock(
+        side_effect=area.suspended.discard
+    )
+    mock_area_manager.is_bright_off_suspended = MagicMock(
+        side_effect=lambda area_id: area_id in area.suspended
+    )
+
+    async def conditions(conditions, area_id, logic):
+        return area.dark
+
+    rule_engine.condition_evaluator.evaluate_conditions = AsyncMock(
+        side_effect=conditions
+    )
+    rule_engine.action_executor.execute_actions = AsyncMock(return_value=True)
+    switch = MagicMock()
+    switch.state = "on"
+    mock_hass.states.get = MagicMock(return_value=switch)
+
+    await rule_engine.async_initialize()
+    yield area
+
+    for task in list(rule_engine._exit_timeout_tasks.values()):
+        task.cancel()
+
+
+class TestBrightnessExitAndSelfCorrection:
+    """Issue #4 in the rule engine: the brightness exit and the self-correction."""
+
+    def test_internal_constants(self):
+        """5 minutes before turning off; 2 minutes before a bright reading counts.
+
+        No time window for a dark reading: it judges the turn-off at any time.
+        """
+        assert ENVIRONMENTAL_EXIT_DELAY_SECONDS == 300
+        assert BRIGHT_OFF_SETTLE_SECONDS == 120
+        assert not hasattr(rule_engine_module, "BRIGHT_OFF_RETRY_WINDOW_SECONDS")
+
+    def test_both_copies_of_the_engine_exit_at_once_in_tests(self):
+        """The no_exit_delay fixture reaches the copy each test imports."""
+        for name in RULE_ENGINE_MODULES:
+            module = importlib.import_module(name)
+            assert module.ENVIRONMENTAL_EXIT_DELAY_SECONDS == 0, name
+
+    async def test_dark_first_reading_suspends_however_late(
+        self, salon, rule_engine, freezer
+    ):
+        """Dark at the first reading after a turn-off, 10 minutes later: suspended.
+
+        Decisions of 2026-11-09: a dark reading judges the turn-off whatever the
+        elapsed time; only a bright one waits for BRIGHT_OFF_SETTLE_SECONDS.
+        """
+        await salon.reading(dark=False)
+        assert salon.services() == ["light.turn_off"]
+        freezer.tick(timedelta(minutes=10))
+
+        await salon.reading(dark=True)
+
+        assert salon.services() == ["light.turn_off", "light.turn_on"]
+        assert salon.suspended == {"salon"}
+        assert rule_engine._bright_off_pending == {}
+
+    async def test_bright_first_reading_clears_the_marker(
+        self, salon, rule_engine, freezer
+    ):
+        """A bright reading 2 minutes after the call: the turn-off was right.
+
+        A later dark is dusk, not the lamps.
+        """
+        await salon.reading(dark=False)
+        assert "salon" in rule_engine._bright_off_pending
+        freezer.tick(timedelta(seconds=BRIGHT_OFF_SETTLE_SECONDS + 1))
+
+        await salon.reading(dark=False)  # the first reading that counts
+        assert rule_engine._bright_off_pending == {}
+
+        await salon.reading(dark=True)
+
+        assert salon.services() == ["light.turn_off", "light.turn_on"]
+        assert salon.suspended == set()
+
+    async def test_bright_reading_while_the_lamps_settle_does_not_count(
+        self, salon, rule_engine, freezer
+    ):
+        """Bright again within 2 minutes of the call: lamps fading, a late sensor.
+
+        Decision of 2026-11-09: that reading does not judge the turn-off; the
+        dark one that follows still does.
+        """
+        await salon.reading(dark=False)
+        freezer.tick(timedelta(seconds=BRIGHT_OFF_SETTLE_SECONDS - 10))
+
+        await salon.reading(dark=False)
+        assert "salon" in rule_engine._bright_off_pending
+
+        await salon.reading(dark=True)
+
+        assert salon.services() == ["light.turn_off", "light.turn_on"]
+        assert salon.suspended == {"salon"}
+        assert rule_engine._bright_off_pending == {}
+
+    async def test_an_unavailable_sensor_is_not_a_reading(self, salon, rule_engine):
+        """An event without a value leaves the turn-off waiting for a real reading."""
+        await salon.reading(dark=False)
+        salon.illuminance = None
+
+        await salon.reading(dark=False)
+        assert "salon" in rule_engine._bright_off_pending
+
+        salon.illuminance = 3.0
+        await salon.reading(dark=True)
+        assert salon.suspended == {"salon"}
+
+    async def test_an_empty_area_clears_the_marker(
+        self, salon, rule_engine, mock_activity_tracker
+    ):
+        """Empty between the turn-off and the reading: the next dark is a new visit."""
+        await salon.reading(dark=False)
+        mock_activity_tracker.async_evaluate_activity = AsyncMock(return_value="empty")
+        await rule_engine._async_evaluate_and_execute("salon")
+        assert rule_engine._bright_off_pending == {}
+
+        await salon.reading(dark=True)  # someone back, the room is dark
+
+        assert salon.services()[-1] == "light.turn_on"
+        assert salon.suspended == set()
+
+    async def test_dark_reading_during_a_slow_turn_off_suspends(
+        self, salon, rule_engine
+    ):
+        """The sensor drops while light.turn_off still runs (blocking call).
+
+        The marker is set before the call: the drop is the first reading. The
+        evaluation of that reading cancels the exit task in the middle of its call,
+        so nothing written after the call could have told the self-correction.
+        """
+        turn_off = _SlowTurnOff(rule_engine)
+
+        await salon.reading(dark=False, exits=False)
+        await turn_off.started()
+        await salon.reading(dark=True, exits=False)
+        await asyncio.gather(turn_off.task, return_exceptions=True)
+
+        assert salon.suspended == {"salon"}
+        assert salon.services() == ["light.turn_off", "light.turn_on"]
+        assert turn_off.task.cancelled()
+        assert rule_engine._bright_off_pending == {}
+
+    async def test_bright_reading_during_the_turn_off_call_does_not_count(
+        self, salon, rule_engine
+    ):
+        """A bright report during the call may be the lamps still on: not counted."""
+        turn_off = _SlowTurnOff(rule_engine)
+
+        await salon.reading(dark=False, exits=False)
+        await turn_off.started()
+        await salon.reading(dark=False, exits=False)
+        assert rule_engine._bright_off_pending == {"salon": None}
+
+        turn_off.release.set()
+        await turn_off.task
+        assert rule_engine._bright_off_pending["salon"] is not None
+
+        await salon.reading(dark=True)
+        assert salon.suspended == {"salon"}
+
+    async def test_failed_turn_off_still_waits_for_its_first_reading(
+        self, salon, rule_engine
+    ):
+        """One bulb that fails makes the call fail; the others may have gone off.
+
+        ActionExecutor turns a service error into False: the marker stays, and a
+        dark first reading still suspends.
+        """
+
+        async def execute(actions, area_id, **kwargs):
+            return actions[0]["service"] != "light.turn_off"
+
+        rule_engine.action_executor.execute_actions = AsyncMock(side_effect=execute)
+
+        await salon.reading(dark=False)
+        assert rule_engine._stats["successful_executions"] == 0
+        assert "salon" in rule_engine._bright_off_pending
+
+        await salon.reading(dark=True)
+
+        assert salon.suspended == {"salon"}
+        assert salon.services() == ["light.turn_off", "light.turn_on"]
+
+    async def test_cancelled_turn_off_keeps_the_marker(self, salon, rule_engine):
+        """A turn-off cancelled during its call (shutdown) may have turned lights off."""
+        turn_off = _SlowTurnOff(rule_engine)
+
+        await salon.reading(dark=False, exits=False)
+        await turn_off.started()
+        turn_off.task.cancel()
+        await asyncio.gather(turn_off.task, return_exceptions=True)
+
+        assert rule_engine._bright_off_pending["salon"] is not None
+
+    async def test_dark_without_brightness_turn_off_does_not_suspend(
+        self, salon, rule_engine, mock_area_manager
+    ):
+        """Dusk in a bright area whose lights were never turned off for brightness."""
+        salon.dark = False
+        rule_engine._previous_env_state["salon"] = {"is_dark": False}
+
+        await salon.reading(dark=True)
+
+        assert salon.services() == ["light.turn_on"]
+        mock_area_manager.suspend_bright_off.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("activity", "released"),
+        [
+            pytest.param("empty", True, id="empty"),
+            pytest.param("movement", False, id="movement"),
+        ],
+    )
+    async def test_only_an_empty_area_releases_the_suspension(
+        self,
+        salon,
+        rule_engine,
+        mock_activity_tracker,
+        mock_area_manager,
+        activity,
+        released,
+    ):
+        """The suspension lasts until the area is empty."""
+        mock_activity_tracker.async_evaluate_activity = AsyncMock(return_value=activity)
+
+        await rule_engine._async_evaluate_and_execute("salon")
+
+        assert mock_area_manager.release_bright_off_suspension.called is released
+        if released:
+            mock_area_manager.release_bright_off_suspension.assert_called_once_with(
+                "salon"
+            )
+
+    async def _dropout_and_back(self, salon) -> None:
+        """The sensor drops out (the sun alone says day), then reads dark again."""
+        salon.illuminance = None
+        await salon.reading(dark=False)
+        salon.illuminance = 64.0
+        await salon.reading(dark=True)
+
+    async def test_self_correction_bypasses_the_cooldown_once(self, salon, rule_engine):
+        """Only the turn-on of the reading that suspended bypasses the cooldown.
+
+        A sensor that drops out and comes back during the suspension makes a new
+        dark transition: it obeys the enter cooldown like any other.
+        """
+        rule_engine._update_environmental_cooldown("salon", "enter")
+        await salon.reading(dark=False)
+        await salon.reading(dark=True)  # the self-correction
+        assert salon.services() == ["light.turn_off", "light.turn_on"]
+        assert salon.suspended == {"salon"}
+
+        await self._dropout_and_back(salon)
+
+        assert salon.services() == ["light.turn_off", "light.turn_on"]
+        assert rule_engine._stats["cooldown_blocks"] == 1
+        assert rule_engine._self_correction_due == set()
+
+    async def test_failed_self_correction_stays_due(self, salon, rule_engine):
+        """A self-correction whose turn-on fails still bypasses the next time."""
+        failures = iter([False])
+
+        async def execute(actions, area_id, **kwargs):
+            if actions[0]["service"] == "light.turn_on":
+                return next(failures, True)
+            return True
+
+        rule_engine.action_executor.execute_actions = AsyncMock(side_effect=execute)
+        rule_engine._update_environmental_cooldown("salon", "enter")
+        await salon.reading(dark=False)
+        await salon.reading(dark=True)  # the self-correction, which fails
+        assert rule_engine._self_correction_due == {"salon"}
+
+        await self._dropout_and_back(salon)
+
+        assert salon.services() == ["light.turn_off", "light.turn_on", "light.turn_on"]
+        assert rule_engine._stats["cooldown_blocks"] == 0
+        assert rule_engine._self_correction_due == set()
+
+    async def test_an_empty_area_drops_a_due_self_correction(
+        self, salon, rule_engine, mock_activity_tracker
+    ):
+        """The next visit starts without the bypass, even if the empty action fails."""
+        rule_engine._self_correction_due.add("salon")
+        rule_engine.action_executor.execute_actions = AsyncMock(return_value=False)
+        mock_activity_tracker.async_evaluate_activity = AsyncMock(return_value="empty")
+
+        await rule_engine._async_evaluate_and_execute("salon")
+
+        assert rule_engine._self_correction_due == set()
+
+    async def test_dark_again_during_enter_cooldown_cancels_pending_exit(
+        self, salon, rule_engine, monkeypatch
+    ):
+        """A dark reading cancels a pending turn-off even when the turn-on is skipped.
+
+        The lights were just turned on for darkness, so the enter cooldown skips
+        the turn-on; the pending exit must still go, or it would turn the lights
+        off in the dark 5 minutes later.
+        """
+        monkeypatch.setattr(rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 30)
+        rule_engine._update_environmental_cooldown("salon", "enter")
+
+        await salon.reading(dark=False, exits=False)
+        assert "salon" in rule_engine._exit_timeout_tasks
+
+        await salon.reading(dark=True, exits=False)
+
+        assert rule_engine._stats["cooldown_blocks"] == 1
+        assert "salon" not in rule_engine._exit_timeout_tasks
+        assert salon.services() == []
+
+    async def test_exit_not_blocked_by_exit_cooldown(self, salon, rule_engine):
+        """An exit right after another one still runs (issue #4, cause 4).
+
+        A transition is recorded when it is detected: an exit skipped for the
+        cooldown was never retried, and the lights stayed on in a bright area.
+        """
+        rule_engine._update_environmental_cooldown("salon", "exit")
+        assert not rule_engine._check_environmental_cooldown("salon", "exit")
+
+        await salon.reading(dark=False)
+
+        assert salon.services() == ["light.turn_off"]
+
+    @pytest.mark.parametrize(
+        ("illuminance", "services"),
+        [
+            pytest.param(None, [], id="no-sensor"),
+            pytest.param(300.0, ["light.turn_off"], id="sensor"),
+        ],
+    )
+    async def test_no_brightness_exit_without_illuminance_sensor(
+        self, salon, rule_engine, mock_area_manager, illuminance, services
+    ):
+        """Without an illuminance sensor the sun alone never turns the lights off."""
+        mock_area_manager.get_area_illuminance = MagicMock(return_value=illuminance)
+
+        await salon.reading(dark=False)
+
+        assert salon.services() == services
+        assert "salon" not in rule_engine._exit_timeout_tasks
+
+
+class TestPendingExitEnds:
+    """A pending brightness turn-off ends with the engine, the area and the switch.
+
+    Each case runs the real exit timer (a short delay) and waits past it: the
+    turn-off must not happen up to 5 minutes after automation was stopped.
+    """
+
+    DELAY = 0.05
+
+    @pytest.fixture(autouse=True)
+    def short_exit_delay(self, monkeypatch):
+        """An exit delay short enough to wait past it."""
+        monkeypatch.setattr(
+            rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", self.DELAY
+        )
+
+    async def _past_the_delay(self) -> None:
+        await asyncio.sleep(self.DELAY * 4)
+
+    async def test_shutdown_cancels_every_pending_exit(self, salon, rule_engine):
+        """An options reload shuts the engine down: its exits go with it."""
+        await salon.reading(dark=False, exits=False)
+        task = rule_engine._exit_timeout_tasks["salon"]
+
+        await rule_engine.async_shutdown()
+        await self._past_the_delay()
+
+        assert task.cancelled()
+        assert rule_engine._exit_timeout_tasks == {}
+        assert salon.services() == []
+
+    async def test_disable_area_cancels_its_pending_exit_only(self, salon, rule_engine):
+        """Disabling one area cancels its exit and leaves another area's alone."""
+        await salon.reading(dark=False, exits=False)
+        rule_engine._assignments["cuisine"] = {
+            "area_id": "cuisine",
+            "app_id": "autolight",
+            "enabled": True,
+        }
+        on_exit = [{"service": "light.turn_off", "domain": "light", "area": "current"}]
+        rule_engine._schedule_exit_action_timeout(
+            "cuisine", on_exit, self.DELAY, "movement"
+        )
+        cuisine = rule_engine._exit_timeout_tasks["cuisine"]
+
+        await rule_engine.disable_area("salon")
+        await self._past_the_delay()
+
+        assert "salon" not in rule_engine._exit_timeout_tasks
+        calls = rule_engine.action_executor.execute_actions.call_args_list
+        assert [call.args[1] for call in calls] == ["cuisine"]
+        assert cuisine.done() and not cuisine.cancelled()
+
+    async def test_switch_turned_off_before_expiry_keeps_the_lights(
+        self, salon, rule_engine, mock_hass
+    ):
+        """The lighting switch turned off during the delay: no turn-off at expiry."""
+        await salon.reading(dark=False, exits=False)
+        mock_hass.states.get.return_value.state = "off"
+
+        await self._past_the_delay()
+
+        assert salon.services() == []
+        assert rule_engine._exit_timeout_tasks == {}
+        assert rule_engine._bright_off_pending == {}
+
+    async def test_switch_still_on_at_expiry_turns_off(self, salon, rule_engine):
+        """The counterpart: the switch on, the exit runs after the delay."""
+        await salon.reading(dark=False, exits=False)
+
+        await self._past_the_delay()
+
+        assert salon.services() == ["light.turn_off"]
+        assert rule_engine._exit_timeout_tasks == {}

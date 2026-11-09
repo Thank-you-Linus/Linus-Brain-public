@@ -596,6 +596,11 @@ class LinusAreaContextSensor(CoordinatorEntity, SensorEntity):
             ),  # Can be None for areas without humidity sensor
             "sun_elevation": area_state.get("sun_elevation") or 0,
             "is_dark": area_state.get("is_dark", False),
+            # The two limits applied to the dark state, and whether brightness has
+            # stopped turning the lights off until the area is empty
+            "dark_threshold": area_state.get("dark_threshold"),
+            "bright_threshold": area_state.get("bright_threshold"),
+            "bright_off_suspended": area_state.get("bright_off_suspended", False),
             # Presence detection (backward compatibility - prefer binary_sensor for new templates)
             "active_presence_entities": active_presence_entities,
             # Automation context
@@ -948,7 +953,8 @@ class LinusInsightSensor(CoordinatorEntity, SensorEntity):
     For example: sensor.linus_brain_dark_threshold_salon
 
     Displays native value with proper unit (e.g., "20 lx", "75%")
-    and includes confidence/source in attributes.
+    and includes confidence/source in attributes. The dark threshold sensor
+    shows the threshold lighting applies, the insight's value in insight_value.
     """
 
     coordinator: LinusBrainCoordinator
@@ -1019,6 +1025,19 @@ class LinusInsightSensor(CoordinatorEntity, SensorEntity):
         self._update_from_insights()
         super()._handle_coordinator_update()
 
+    def _applied_value(self) -> float | None:
+        """The value lighting applies, for an insight type it does not read.
+
+        Lighting takes the darkness threshold from the option (default 20 lx),
+        never from the insight: the sensor shows that value, like the activity
+        sensor's dark_threshold attribute, and the insight stays in its
+        attributes (issue #4). None for the other insight types.
+        """
+        area_manager = getattr(self._coordinator, "area_manager", None)
+        if self._insight_type != "dark_threshold_lux" or area_manager is None:
+            return None
+        return area_manager.get_dark_threshold(self._area_id)
+
     def _update_from_insights(self) -> None:
         """Update sensor value and attributes from insights manager."""
         from .const import get_insight_value
@@ -1030,6 +1049,13 @@ class LinusInsightSensor(CoordinatorEntity, SensorEntity):
             insight_type=self._insight_type,
             default=None,
         )
+        applied = self._applied_value()
+
+        if insight is None and applied is not None:
+            self._attr_native_value = applied
+            self._attr_available = True
+            self._attr_extra_state_attributes = {"insight_value": None}
+            return
 
         if insight is None:
             # No insight available at any level
@@ -1049,7 +1075,7 @@ class LinusInsightSensor(CoordinatorEntity, SensorEntity):
         value = get_insight_value(insight, self._config["value_path"])
 
         # Set native value
-        self._attr_native_value = value
+        self._attr_native_value = value if applied is None else applied
         self._attr_available = True
 
         _LOGGER.debug(
@@ -1070,3 +1096,6 @@ class LinusInsightSensor(CoordinatorEntity, SensorEntity):
                 "value", {}
             ),  # Include full value for complex insights
         }
+        if applied is not None:
+            # The insight's own value, which lighting does not apply
+            self._attr_extra_state_attributes["insight_value"] = value

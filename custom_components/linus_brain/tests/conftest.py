@@ -2,6 +2,7 @@
 Pytest configuration and fixtures for Linus Brain tests.
 """
 
+import importlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -257,3 +258,26 @@ def mock_registry_entry_factory(
         return entry
 
     return _factory
+
+
+# The rule engine is loaded under two names: linus_brain.* by the relative imports
+# of the tests, custom_components.linus_brain.* by the absolute ones and by Home
+# Assistant's loader. Each copy has its own module constants.
+RULE_ENGINE_MODULES = (
+    "linus_brain.utils.rule_engine",
+    "custom_components.linus_brain.utils.rule_engine",
+)
+
+
+@pytest.fixture(autouse=True)
+def no_exit_delay(monkeypatch):
+    """Brightness exits run at once in tests, in both copies of the rule engine.
+
+    In production brightness waits ENVIRONMENTAL_EXIT_DELAY_SECONDS (5 minutes) before
+    turning lights off; the tests that are not about this delay would otherwise wait for
+    it. A test about the delay patches the copy it uses after this fixture, so its
+    value wins there.
+    """
+    for name in RULE_ENGINE_MODULES:
+        module = importlib.import_module(name)
+        monkeypatch.setattr(module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 0)

@@ -74,7 +74,7 @@ CONFIG_SCHEMA = vol.Schema(
         vol.Optional(
             CONF_ENVIRONMENTAL_CHECK_INTERVAL,
             default=DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL,
-            description="Interval in seconds between environmental state checks (lux, temperature, etc.)",
+            description="Minimum seconds between two turn-ons caused by darkness",
         ): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
     }
 )
@@ -406,8 +406,8 @@ class LinusBrainOptionsFlow(config_entries.OptionsFlow):
                     "Default: 300 seconds (5 min). Range: 1-7200 seconds."
                 ),
                 "environmental_check_interval_desc": (
-                    "Interval in seconds between environmental state checks (lux, temperature, humidity, etc.). "
-                    "Prevents rapid lighting changes when environmental values fluctuate near thresholds. "
+                    "Minimum time in seconds between two times the lights turn on because the area got dark. "
+                    "Turning them off for brightness does not use it: it waits a fixed 5 minutes. "
                     "Default: 30 seconds. Range: 5-600 seconds."
                 ),
             },

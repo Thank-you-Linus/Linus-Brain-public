@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from homeassistant.util import dt as dt_util
 
+from ..utils import rule_engine as rule_engine_module
 from ..utils.rule_engine import DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL, RuleEngine
 
 
@@ -300,9 +301,24 @@ class TestEnvironmentalCooldownIntegration:
 
     @pytest.mark.asyncio
     async def test_environmental_flickering_prevented_by_cooldown(
-        self, rule_engine, mock_hass, mock_activity_tracker, mock_area_manager
+        self,
+        rule_engine,
+        mock_hass,
+        mock_activity_tracker,
+        mock_area_manager,
+        monkeypatch,
     ):
-        """Test that rapid environmental fluctuations near threshold are prevented."""
+        """Rapid dark/bright fluctuations turn the lights on once, and never off.
+
+        Updated for issue #4: the second turn-off used to be blocked by the exit
+        cooldown, and the first one ran at once. Exits no longer consult the
+        cooldown (a blocked exit was lost); they wait a fixed delay, cancelled when
+        the area is dark again. The enter cooldown still skips a second turn-on.
+        Near the threshold itself (19 ↔ 21 lux) the dead band of AreaManager keeps
+        the area dark (test_area_manager.py, TestDarkStateDeadBand).
+        """
+        monkeypatch.setattr(rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 30)
+
         # Setup
         mock_activity_tracker.async_evaluate_activity = AsyncMock(
             return_value="movement"
@@ -331,7 +347,7 @@ class TestEnvironmentalCooldownIntegration:
 
         await rule_engine.async_initialize()
 
-        # First: 19 lux (dark) - lights should turn ON
+        # First: dark - lights should turn ON
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": True}
         )
@@ -348,7 +364,7 @@ class TestEnvironmentalCooldownIntegration:
         # Reset mock
         rule_engine.action_executor.execute_actions.reset_mock()
 
-        # Second: 21 lux (bright) - lights should turn OFF (exit action, different cooldown)
+        # Second: bright - the turn-off waits its delay
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": False}
         )
@@ -356,13 +372,11 @@ class TestEnvironmentalCooldownIntegration:
         rule_engine._async_state_change_handler(event)
         await asyncio.sleep(2.5)
 
-        # Verify lights turned off (exit cooldown is separate)
-        assert rule_engine.action_executor.execute_actions.call_count == 1
+        rule_engine.action_executor.execute_actions.assert_not_called()
+        assert "salon" in rule_engine._exit_timeout_tasks
 
-        # Reset mock
-        rule_engine.action_executor.execute_actions.reset_mock()
-
-        # Third: 19 lux (dark again) - should be BLOCKED by enter environmental cooldown
+        # Third: dark again - the pending turn-off is cancelled, and the enter
+        # cooldown skips a second turn-on (the lights are still on)
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": True}
         )
@@ -370,10 +384,11 @@ class TestEnvironmentalCooldownIntegration:
         rule_engine._async_state_change_handler(event)
         await asyncio.sleep(2.5)
 
-        # Verify lights did NOT turn on (blocked by environmental cooldown)
         rule_engine.action_executor.execute_actions.assert_not_called()
+        assert "salon" not in rule_engine._exit_timeout_tasks
+        assert rule_engine._stats["cooldown_blocks"] == 1
 
-        # Fourth: 21 lux (bright again) - should be BLOCKED by exit environmental cooldown
+        # Fourth: bright again - a new turn-off waits its whole delay
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": False}
         )
@@ -381,8 +396,10 @@ class TestEnvironmentalCooldownIntegration:
         rule_engine._async_state_change_handler(event)
         await asyncio.sleep(2.5)
 
-        # Verify lights did NOT turn off (blocked by exit environmental cooldown)
         rule_engine.action_executor.execute_actions.assert_not_called()
+        assert rule_engine.get_exit_timeout_remaining("salon") > 25
+
+        rule_engine._cancel_exit_action_timeout("salon")
 
     @pytest.mark.asyncio
     async def test_environmental_cooldown_expires_allows_action(

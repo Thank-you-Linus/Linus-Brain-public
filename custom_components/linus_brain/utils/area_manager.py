@@ -26,6 +26,7 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, State, split_entity_id
 from homeassistant.helpers import area_registry, device_registry, entity_registry
 
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from ..utils.insights_manager import InsightsManager
 
 from ..const import (
+    BRIGHT_MARGIN_LUX,
     CONF_PRESENCE_DETECTION_CONFIG,
     DEFAULT_ACTIVITY_TYPES,
     DEFAULT_AUTOLIGHT_APP,
@@ -213,6 +215,67 @@ class AreaManager:
         self._area_registry = area_registry.async_get(hass)
         self._insights_manager = insights_manager
         self._config_entry = config_entry
+        # Memory of the dark state per area (illuminance only), so that the lamps' own
+        # light cannot flip it back and forth: see _illuminance_is_dark
+        self._lux_dark: dict[str, bool] = {}
+        # Areas where brightness no longer turns the lights off until the area is empty
+        self._bright_off_suspended: set[str] = set()
+
+    def suspend_bright_off(self, area_id: str) -> None:
+        """Stop brightness from turning the lights off until the area is empty."""
+        self._bright_off_suspended.add(area_id)
+
+    def release_bright_off_suspension(self, area_id: str) -> None:
+        """Let brightness turn the lights off again (the area is empty)."""
+        self._bright_off_suspended.discard(area_id)
+
+    def is_bright_off_suspended(self, area_id: str) -> bool:
+        """Tell whether brightness is currently barred from turning the lights off."""
+        return area_id in self._bright_off_suspended
+
+    def area_light_is_on(self, area_id: str) -> bool:
+        """
+        Tell whether at least one light of the area is on.
+
+        Only a light whose state is "on" counts: an unavailable or unknown light
+        cannot be trusted to light the sensor, so it counts as off.
+        """
+        for entity_id in self.get_area_entities(area_id, domain="light"):
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state == STATE_ON:
+                return True
+        return False
+
+    def _illuminance_is_dark(
+        self,
+        area_id: str,
+        illuminance: float,
+        dark_threshold: float,
+        bright_threshold: float,
+        lamps_on: bool,
+    ) -> bool:
+        """
+        Dark state of an area from its illuminance.
+
+        While a light of the area is on (lamps_on), with a dead band: dark below
+        the dark threshold, bright above the bright threshold, and unchanged in
+        between (the behaviour of Home Assistant's ThresholdSensor). A first
+        reading inside the band is not dark, as before. A suspended area (the
+        lamps light its sensor) stays dark whatever the reading.
+
+        With every light off, no lamp can light the sensor: the single threshold
+        decides, as before issue #4 (decision of 2026-11-09), and the memory
+        follows it.
+        """
+        if not lamps_on:
+            self._lux_dark[area_id] = illuminance < dark_threshold
+        elif area_id in self._bright_off_suspended or illuminance < dark_threshold:
+            self._lux_dark[area_id] = True
+        elif illuminance > bright_threshold:
+            self._lux_dark[area_id] = False
+        else:
+            self._lux_dark.setdefault(area_id, False)
+        return self._lux_dark[area_id]
 
     def _get_monitored_entities(self) -> dict[str, list[str]]:
         """
@@ -941,6 +1004,34 @@ class AreaManager:
 
         return None
 
+    def get_dark_threshold(self, area_id: str, instance_id: str | None = None) -> float:
+        """The darkness threshold of an area, in lux.
+
+        The dark_lux_threshold option (default 20 lx). A cloud insight replaces it
+        only when instance_id is given: no production caller passes one (lighting
+        through ConditionEvaluator and RuleEngine, the activity sensor's is_dark,
+        the dark threshold sensor), so they all use the option.
+        """
+        dark_threshold = DEFAULT_DARK_THRESHOLD_LUX
+        if self._config_entry:
+            from ..const import CONF_DARK_LUX_THRESHOLD
+
+            dark_threshold = self._config_entry.options.get(
+                CONF_DARK_LUX_THRESHOLD, DEFAULT_DARK_THRESHOLD_LUX
+            )
+
+        # Cloud insight (a shared value, not learned per home)
+        if self._insights_manager and instance_id:
+            dark_insight = self._insights_manager.get_insight(
+                instance_id, area_id, "dark_threshold_lux"
+            )
+            if dark_insight and "value" in dark_insight:
+                dark_threshold = float(
+                    dark_insight["value"].get("threshold", dark_threshold)
+                )
+
+        return float(dark_threshold)
+
     def get_area_environmental_state(
         self, area_id: str, instance_id: str | None = None
     ) -> JsonDict:
@@ -952,14 +1043,17 @@ class AreaManager:
         - temperature: Temperature from configured sensor or average
         - humidity: Humidity from configured sensor or average
         - sun_elevation: Current sun angle
-        - is_dark: True if lux < darkness threshold (option, default 20 lx)
-          OR sun < 3 degrees (sun only with the sun elevation option)
+        - is_dark: True if the area is dark by illuminance OR sun < 3 degrees (sun
+          only with the sun elevation option). By illuminance it is dark below the
+          darkness threshold (option, default 20 lx). While a light of the area is
+          on, it is bright again only above that threshold + BRIGHT_MARGIN_LUX and
+          keeps its previous state in between; with every light off, the single
+          threshold decides
+        - dark_threshold, bright_threshold: the two limits actually applied (the
+          same value when every light is off)
+        - bright_off_suspended: brightness no longer turns the lights off
 
-        The darkness threshold is the dark_lux_threshold option (default
-        20 lx). A cloud insight replaces it only when instance_id is given:
-        no production caller passes one (lighting through ConditionEvaluator
-        and RuleEngine, the activity sensor's is_dark), so they all use the
-        option.
+        The darkness threshold comes from get_dark_threshold.
 
         Args:
             area_id: The area ID to check
@@ -997,57 +1091,35 @@ class AreaManager:
             f"use_sun_elevation={use_sun_elevation}"
         )
 
-        # Dark threshold: User Config > Default Constant; a cloud insight only
-        # when instance_id is given (no production caller passes one)
-        # 1. Start with hardcoded default
-        dark_threshold = DEFAULT_DARK_THRESHOLD_LUX  # 20.0 lux
+        dark_threshold = self.get_dark_threshold(area_id, instance_id)
 
-        # 2. Override with user-configured value if available (local default)
-        if self._config_entry:
-            from ..const import CONF_DARK_LUX_THRESHOLD
+        # The dead band applies only while a lamp of the area can light the
+        # sensor (decision of 2026-11-09); with every light off, one threshold
+        lamps_on = illuminance is not None and self.area_light_is_on(area_id)
+        bright_threshold = (
+            dark_threshold + BRIGHT_MARGIN_LUX if lamps_on else dark_threshold
+        )
+        lux_dark = (
+            self._illuminance_is_dark(
+                area_id, illuminance, dark_threshold, bright_threshold, lamps_on
+            )
+            if illuminance is not None
+            else None
+        )
+        sun_dark = (
+            sun_elevation < DEFAULT_DARK_THRESHOLD_SUN_ELEVATION
+            if sun_elevation is not None
+            else None
+        )
 
-            dark_threshold = self._config_entry.options.get(
-                CONF_DARK_LUX_THRESHOLD, DEFAULT_DARK_THRESHOLD_LUX
-            )
-
-        # 3. Cloud insight (shared value, not learned per home), only when
-        # instance_id is given
-        if self._insights_manager and instance_id:
-            dark_insight = self._insights_manager.get_insight(
-                instance_id, area_id, "dark_threshold_lux"
-            )
-            if dark_insight and "value" in dark_insight:
-                dark_threshold = float(
-                    dark_insight["value"].get("threshold", dark_threshold)
-                )
-
-        is_dark = False
-
-        if illuminance is not None and sun_elevation is not None:
-            _LOGGER.debug(
-                f"Area {area_id}: Using both illuminance AND sun_elevation "
-                f"(illuminance={illuminance} < {dark_threshold} OR sun_elevation={sun_elevation} < {DEFAULT_DARK_THRESHOLD_SUN_ELEVATION})"
-            )
-            is_dark = (
-                illuminance < dark_threshold
-                or sun_elevation < DEFAULT_DARK_THRESHOLD_SUN_ELEVATION
-            )
-        elif illuminance is not None:
-            _LOGGER.debug(
-                f"Area {area_id}: Using ONLY illuminance "
-                f"(illuminance={illuminance} < {dark_threshold})"
-            )
-            is_dark = illuminance < dark_threshold
-        elif sun_elevation is not None:
-            _LOGGER.debug(
-                f"Area {area_id}: Using ONLY sun_elevation "
-                f"(sun_elevation={sun_elevation} < {DEFAULT_DARK_THRESHOLD_SUN_ELEVATION})"
-            )
-            is_dark = sun_elevation < DEFAULT_DARK_THRESHOLD_SUN_ELEVATION
+        # Illuminance and sun elevation are combined with OR; either one alone
+        # decides when the other is missing, and nothing known means not dark
+        is_dark = bool(lux_dark) or bool(sun_dark)
 
         _LOGGER.debug(
             f"Environmental state for {area_id}: "
-            f"dark_threshold={dark_threshold}, "
+            f"dark_threshold={dark_threshold}, bright_threshold={bright_threshold}, "
+            f"illuminance={illuminance}, sun_elevation={sun_elevation}, "
             f"is_dark={is_dark}"
         )
 
@@ -1057,6 +1129,9 @@ class AreaManager:
             "humidity": humidity,
             "sun_elevation": sun_elevation,
             "is_dark": is_dark,
+            "dark_threshold": dark_threshold,
+            "bright_threshold": bright_threshold,
+            "bright_off_suspended": area_id in self._bright_off_suspended,
         }
 
     def get_area_temperature(self, area_id: str) -> float | None:

@@ -31,12 +31,28 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
 - **Seuil d'obscurité** (`dark_threshold`) : en dessous de cette luminosité, une zone équipée d'un
   capteur de luminosité est considérée comme sombre. Par défaut 20 lx ; vous pouvez le changer dans
   les options de l'intégration (« Seuil de luminosité pour obscurité »), et c'est votre valeur que
-  l'éclairage automatique utilise. Avec l'option « Utiliser l'élévation solaire » (activée par
-  défaut), une zone est aussi sombre quand le soleil est à moins de 3° au-dessus de l'horizon, quelle
-  que soit la luminosité. Une zone sans capteur de luminosité ne dépend que du soleil : si l'option
-  est désactivée, elle n'est jamais considérée comme sombre. L'entité affiche la valeur commune
-  envoyée par le cloud Linus, pas votre réglage. Ce n'est pas encore un seuil calculé pour votre
-  maison.
+  l'éclairage automatique utilise. Tant qu'une lumière de la zone est allumée, la zone ne redevient
+  claire qu'au-dessus de ce seuil + 130 lx (150 lx par défaut) ; entre les deux, elle reste dans son
+  état, si bien que la lumière de vos lampes ne les fait pas s'éteindre et se rallumer en boucle.
+  Toutes les lumières de la zone éteintes, le seuil seul décide (décidé le 9 novembre 2026).
+  L'éclairage automatique attend 5 minutes avant d'éteindre les lumières parce que la zone est
+  devenue claire, et ne les éteint que si la luminosité est alors encore au-dessus de cette limite ;
+  sinon il attend 5 minutes de plus, et y renonce si la zone redevient sombre ou se vide. Un capteur
+  qui ne dépasse jamais cette limite laisse les lumières allumées jusqu'à ce que la zone soit vide.
+  Si une mesure qui suit cette extinction est sombre, même longtemps après, et que la zone ne s'est
+  pas vidée entre-temps, c'est que vos lampes éclairaient le capteur : les lumières se rallument et
+  restent allumées jusqu'à ce que la zone soit vide. Une mesure claire confirme l'extinction, mais
+  seulement à partir de 2 minutes après : avant, vos lampes peuvent encore être en train de
+  s'éteindre (décidé le 9 novembre 2026). Tant que la zone est dans l'activité occupée (après 5
+  minutes de mouvement par défaut), la luminosité n'éteint pas les lumières : elles s'éteignent
+  quand la zone se vide. Avec l'option « Utiliser l'élévation solaire » (activée par défaut), une
+  zone est aussi sombre quand le soleil est à moins de 3° au-dessus de l'horizon, quelle que soit la
+  luminosité. Une zone sans capteur de luminosité ne dépend que du soleil : si l'option est
+  désactivée, elle n'est jamais considérée comme sombre ; le soleil peut y allumer les lumières,
+  jamais les éteindre : seule une zone vide les éteint. L'entité affiche le seuil appliqué : votre
+  réglage, ou 20 lx. Ce n'est pas encore un seuil calculé pour votre maison. L'entité d'activité
+  (`activity`) affiche les deux limites appliquées et si l'extinction par la luminosité est
+  suspendue.
 - **Diagnostics et synchro** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`) : date de la dernière synchronisation, état de la connexion au cloud,
   erreurs, zones surveillées, déclenchements des règles, et un bouton pour synchroniser maintenant.

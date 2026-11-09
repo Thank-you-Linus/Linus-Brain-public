@@ -55,7 +55,7 @@
           "inactive_timeout": "Inactive Timeout",
           "occupied_threshold": "Occupied Threshold",
           "occupied_inactive_timeout": "Occupied Inactive Timeout",
-          "environmental_check_interval": "Environmental Check Interval"
+          "environmental_check_interval": "Minimum Delay Between Darkness Turn-ons"
         },
         "data_description": {
           "use_sun_elevation": "Use sun elevation in addition to illuminance for darkness detection (recommended)",
@@ -64,7 +64,7 @@
           "inactive_timeout": "Time in seconds before an area transitions from movement to inactive (1-3600s, default: 60). Cloud values override this.",
           "occupied_threshold": "Time in seconds before an area transitions from movement to occupied (1-7200s, default: 300). Cloud values override this.",
           "occupied_inactive_timeout": "Time in seconds before an area transitions from occupied to inactive (1-7200s, default: 300). Allows longer timeouts for prolonged occupation.",
-          "environmental_check_interval": "Interval in seconds between environmental state checks (lux, temperature, humidity, etc.) to prevent rapid lighting changes when values fluctuate (5-600s, default: 30)."
+          "environmental_check_interval": "Minimum time in seconds between two times the lights turn on because the area got dark (5-600s, default: 30). Turning them off for brightness does not use it: it waits a fixed 5 minutes."
         }
       }
     }

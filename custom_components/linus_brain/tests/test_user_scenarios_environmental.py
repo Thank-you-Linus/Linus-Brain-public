@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from homeassistant.util import dt as dt_util
 
+from ..utils import rule_engine as rule_engine_module
 from ..utils.rule_engine import RuleEngine
 
 
@@ -153,15 +154,30 @@ class TestUserScenarioCloudyDay:
     L'utilisateur est dans son salon. Des nuages passent devant le soleil,
     créant des variations rapides de luminosité. Le système doit:
     - Allumer les lumières quand il fait sombre
-    - Éteindre les lumières quand il fait clair
-    - Ne pas osciller rapidement (grâce aux cooldowns)
+    - Éteindre les lumières quand il fait clair, après un délai fixe
+    - Ne pas osciller rapidement (le délai est annulé quand il refait sombre)
     """
 
     @pytest.mark.asyncio
     async def test_cloudy_day_prevents_light_oscillation(
-        self, rule_engine, mock_hass, mock_activity_tracker, mock_area_manager
+        self,
+        rule_engine,
+        mock_hass,
+        mock_activity_tracker,
+        mock_area_manager,
+        monkeypatch,
     ):
-        """Test qu'une journée nuageuse ne cause pas d'oscillation des lumières."""
+        """Une journée nuageuse allume les lumières une fois, sans les éteindre.
+
+        Réécrit pour l'issue #4 : ce test éteignait les lumières dès le départ du
+        premier nuage, puis comptait sur le cooldown de sortie pour bloquer la
+        deuxième extinction. Une sortie ne consulte plus ce cooldown (une sortie
+        bloquée était perdue) : elle attend un délai fixe (5 min, 30 s ici), annulé
+        dès que la zone redevient sombre. Les nuages qui passent pendant ce délai ne
+        font donc rien osciller.
+        """
+        monkeypatch.setattr(rule_engine_module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 30)
+
         # Setup: Mock switch state to enable feature
         mock_switch_state = MagicMock()
         mock_switch_state.state = "on"
@@ -201,49 +217,43 @@ class TestUserScenarioCloudyDay:
         # Reset counter
         rule_engine.action_executor.execute_actions.reset_mock()
 
-        # T+10s: Le nuage part → clair (500 lux) → lumières OFF
+        # T+10s: Le nuage part → clair (500 lux) → extinction programmée, pas immédiate
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": False, "illuminance": 500}
         )
         rule_engine._async_state_change_handler(event)
         await asyncio.sleep(2.5)
 
-        assert rule_engine.action_executor.execute_actions.call_count == 1
-        assert "exit" in rule_engine._last_environmental_action.get("living_room", {})
-        exit_time = rule_engine._last_environmental_action["living_room"]["exit"]
-
-        # Reset counter
-        rule_engine.action_executor.execute_actions.reset_mock()
+        rule_engine.action_executor.execute_actions.assert_not_called()
+        assert "living_room" in rule_engine._exit_timeout_tasks
 
         # T+20s: Un autre nuage passe → sombre (5 lux)
-        # ❌ BLOQUÉ par cooldown enter (< 5 minutes depuis T+0s)
+        # → l'extinction programmée est annulée, les lumières restent allumées
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": True, "illuminance": 5}
         )
         rule_engine._async_state_change_handler(event)
         await asyncio.sleep(2.5)
 
-        # Les lumières ne doivent PAS se rallumer (cooldown enter actif)
         rule_engine.action_executor.execute_actions.assert_not_called()
+        assert "living_room" not in rule_engine._exit_timeout_tasks
 
-        # T+30s: Le nuage part → clair (500 lux)
-        # ❌ BLOQUÉ par cooldown exit (< 5 minutes depuis T+10s)
+        # T+30s: Le nuage part → clair (500 lux) → nouvelle extinction programmée
         mock_area_manager.get_area_environmental_state = MagicMock(
             return_value={"is_dark": False, "illuminance": 500}
         )
         rule_engine._async_state_change_handler(event)
         await asyncio.sleep(2.5)
 
-        # Les lumières ne doivent PAS s'éteindre à nouveau (cooldown exit actif)
+        # Les lumières ne se sont jamais éteintes : aucune oscillation
         rule_engine.action_executor.execute_actions.assert_not_called()
-
-        # Vérifier que les timestamps de cooldown n'ont pas changé
+        assert "living_room" in rule_engine._exit_timeout_tasks
+        assert "exit" not in rule_engine._last_environmental_action["living_room"]
         assert (
             rule_engine._last_environmental_action["living_room"]["enter"] == enter_time
         )
-        assert (
-            rule_engine._last_environmental_action["living_room"]["exit"] == exit_time
-        )
+
+        rule_engine._cancel_exit_action_timeout("living_room")
 
 
 class TestUserScenarioTwilight:

@@ -20,6 +20,11 @@ from homeassistant.helpers import area_registry
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
+from ..const import (
+    ACTIVITY_EMPTY,
+    BRIGHT_OFF_SETTLE_SECONDS,
+    ENVIRONMENTAL_EXIT_DELAY_SECONDS,
+)
 from .action_executor import ActionExecutor
 from .app_storage import AppStorage
 from .condition_evaluator import ConditionEvaluator
@@ -28,9 +33,8 @@ from .entity_resolver import EntityResolver
 _LOGGER = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 30
-DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL = (
-    30  # Default interval (seconds) between environmental state checks
-)
+# Default minimum delay (seconds) between two turn-ons caused by darkness
+DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL = 30
 DEBOUNCE_SECONDS = 2
 
 
@@ -92,8 +96,10 @@ class RuleEngine:
         # Format: {area_id: {"is_dark": bool}}
         self._previous_env_state: dict[str, dict[str, bool]] = {}
 
-        # Lux-based action tracking for cooldown (prevents rapid flickering)
-        # Tracks separate cooldowns for enter (lights ON) and exit (lights OFF) actions
+        # Last environmental actions. "enter" (lights on for darkness) sets the enter
+        # cooldown, environmental_check_interval. "exit" (lights off for brightness)
+        # is only a record: no cooldown reads it, and the self-correction uses
+        # _bright_off_pending (issue #4)
         # Format: {area_id: {"enter": datetime, "exit": datetime}}
         self._last_environmental_action: dict[str, dict[str, datetime]] = {}
 
@@ -105,6 +111,17 @@ class RuleEngine:
         # Exit timeout metadata for calculating remaining time
         # Format: {area_id: {"start_time": datetime, "duration": float}}
         self._exit_timeout_metadata: dict[str, dict[str, Any]] = {}
+
+        # Brightness turn-offs waiting for an illuminance reading that judges them
+        # (issue #4, decisions of 2026-11-09): a dark reading means the lamps lit
+        # the sensor. The value is when a bright reading starts to count: None
+        # while the turn-off call runs, its end + BRIGHT_OFF_SETTLE_SECONDS after.
+        # Format: {area_id: datetime | None}
+        self._bright_off_pending: dict[str, datetime | None] = {}
+
+        # Areas whose next turn-on for darkness is the self-correction: that one
+        # turn-on bypasses the enter cooldown. Format: {area_id}
+        self._self_correction_due: set[str] = set()
 
         self._stats = {
             "total_triggers": 0,
@@ -160,6 +177,11 @@ class RuleEngine:
                 task.cancel()
 
         self._debounce_tasks.clear()
+
+        # A pending brightness turn-off must not outlive the engine (an options
+        # reload builds a new one): it would turn the lights off up to 5 min later
+        for area_id in list(self._exit_timeout_tasks):
+            self._cancel_exit_action_timeout(area_id)
 
     async def _ensure_default_assignments(self) -> None:
         """
@@ -385,8 +407,10 @@ class RuleEngine:
         Get current environmental state for an area.
 
         Uses area_manager.get_area_environmental_state() to compute:
-        - is_dark: True if illuminance < darkness threshold (option, default
-          20 lx) or sun elevation < 3° (sun only with the sun elevation option)
+        - is_dark: dark by illuminance (below the darkness threshold option,
+          default 20 lx; while a light of the area is on, bright again only above
+          that threshold + 130 lx) or sun elevation < 3° (sun only with the sun
+          elevation option)
 
         Args:
             area_id: Area ID
@@ -401,6 +425,66 @@ class RuleEngine:
         return {
             "is_dark": env_state.get("is_dark", False),
         }
+
+    def _is_illuminance_reading(
+        self, area_id: str, event: Event[EventStateChangedData]
+    ) -> bool:
+        """Tell whether a state change is a new illuminance reading of the area.
+
+        One of the area's illuminance sensors (not the sun) has a new numeric
+        value. An unavailable sensor says nothing about the room, and neither
+        does an event whose value did not change: an attribute-only update
+        (Zigbee2MQTT attributes, a sensor that repeats its last lux with every
+        motion message) would otherwise pass for a reading that judges a
+        brightness turn-off.
+        """
+        if not self.area_manager:
+            return False
+        sensors = self.area_manager.get_area_entities(
+            area_id, domain="sensor", device_class="illuminance"
+        )
+        if event.data.get("entity_id") not in sensors:
+            return False
+        new_state = event.data.get("new_state")
+        if new_state is None:
+            return False
+        try:
+            float(new_state.state)
+        except (TypeError, ValueError):
+            return False
+        old_state = event.data.get("old_state")
+        return old_state is None or old_state.state != new_state.state
+
+    def _judge_bright_off_by_reading(self, area_id: str, is_dark: bool) -> bool:
+        """Let the readings after a brightness turn-off judge it (issue #4).
+
+        Decisions of 2026-11-09: a dark reading, however late, as long as the area
+        has not been empty in between, means the lamps lit the sensor.
+        The area is suspended: dark until it is empty, so the lights come back on
+        and brightness no longer turns them off. A bright reading means the
+        turn-off was right, and the marker goes, but only from
+        BRIGHT_OFF_SETTLE_SECONDS after the call ended: during the call and just
+        after, it may still be the lamps' light (lamps fading out, a group whose
+        bulbs report one by one, a late report), so it is not counted.
+
+        Returns True when this reading suspended the area.
+        """
+        if area_id not in self._bright_off_pending or not self.area_manager:
+            return False
+        if is_dark:
+            del self._bright_off_pending[area_id]
+            _LOGGER.info(
+                f"Environmental transition for {area_id}: dark after a brightness "
+                f"turn-off, brightness will not turn the lights off until the area "
+                f"is empty"
+            )
+            self.area_manager.suspend_bright_off(area_id)
+            self._self_correction_due.add(area_id)
+            return True
+        counts_from = self._bright_off_pending[area_id]
+        if counts_from is not None and dt_util.utcnow() >= counts_from:
+            del self._bright_off_pending[area_id]
+        return False
 
     def _detect_environmental_transition(
         self, area_id: str, current_state: dict[str, bool]
@@ -535,7 +619,8 @@ class RuleEngine:
         """
         Disable automation for an area.
 
-        Removes all listeners for the area and clears environmental state cache.
+        Removes all listeners for the area, clears environmental state cache and
+        cancels a pending brightness turn-off.
 
         Args:
             area_id: Area ID
@@ -545,6 +630,7 @@ class RuleEngine:
 
         self._listeners.pop(area_id, None)
         self._previous_env_state.pop(area_id, None)
+        self._cancel_exit_action_timeout(area_id)
 
         _LOGGER.info(f"Disabled automation for area: {area_id}")
 
@@ -624,6 +710,15 @@ class RuleEngine:
                 # Update cache for next comparison
                 self._previous_env_state[area_id] = current_env_state
 
+                # Before the transition check: a dark reading after a brightness
+                # turn-off suspends the area, and its became_dark transition below
+                # turns the lights back on
+                suspended = self._is_illuminance_reading(
+                    area_id, event
+                ) and self._judge_bright_off_by_reading(
+                    area_id, bool(current_env_state.get("is_dark"))
+                )
+
                 if transition:
                     _LOGGER.debug(
                         f"Environmental transition detected for {area_id}: {transition} "
@@ -633,7 +728,12 @@ class RuleEngine:
                     # Use separate debounce key for environmental triggers
                     key = f"{area_id}_env_transition"
                 else:
-                    # Environmental entity changed but no transition, skip
+                    # Environmental entity changed but no transition, skip. A
+                    # self-correction set by this reading has no evaluation to run
+                    # it (the area was already dark, through the sun): it must not
+                    # wait for a later one
+                    if suspended:
+                        self._self_correction_due.discard(area_id)
                     _LOGGER.debug(
                         f"Environmental entity {entity_id} changed for {area_id} "
                         f"but no transition detected, skipping"
@@ -700,6 +800,25 @@ class RuleEngine:
         """
         self._stats["total_triggers"] += 1
 
+        # The self-correction turns the lights back on whatever the cooldown: once
+        # suspended the area stays dark until it is empty, so a blocked turn-on
+        # would leave it dark with the lights off. It belongs to the next
+        # evaluation of the area dark, the one that turns the lights back on, and
+        # is used up here even when that evaluation is skipped (switch off, no
+        # actions for the activity...): a later dark transition (a reading above
+        # the threshold for a moment, then dark again) obeys the cooldown. Only a
+        # turn-on that fails or is cancelled keeps it due (below)
+        self_correction = (
+            is_environmental
+            and area_id in self._self_correction_due
+            and self.area_manager is not None
+            and bool(
+                self.area_manager.get_area_environmental_state(area_id).get("is_dark")
+            )
+        )
+        if self_correction:
+            self._self_correction_due.discard(area_id)
+
         if area_id not in self._assignments:
             _LOGGER.debug(f"No assignment for area {area_id}")
             return
@@ -719,6 +838,14 @@ class RuleEngine:
                 area_id
             )
 
+        if current_activity == ACTIVITY_EMPTY:
+            # An empty area lets brightness turn the lights off again, and forgets a
+            # brightness turn-off still waiting for a reading that judges it
+            self._bright_off_pending.pop(area_id, None)
+            self._self_correction_due.discard(area_id)
+            if self.area_manager:
+                self.area_manager.release_bright_off_suspension(area_id)
+
         assignment = self._assignments[area_id]
         app_id = assignment.get("app_id")
 
@@ -731,21 +858,7 @@ class RuleEngine:
             _LOGGER.warning(f"App {app_id} not found for area {area_id}")
             return
 
-        # Check if this app/feature is enabled for this area
-        # Check the switch entity state via Home Assistant
-        switch_entity_id = f"switch.linus_brain_feature_{app_id}_{area_id}"
-        switch_state = self.hass.states.get(switch_entity_id)
-
-        if switch_state is None:
-            _LOGGER.debug(
-                f"Switch {switch_entity_id} not found, assuming app {app_id} is disabled for area {area_id}"
-            )
-            return
-
-        if switch_state.state != "on":
-            _LOGGER.debug(
-                f"App {app_id} not enabled for area {area_id} (switch is {switch_state.state}), skipping execution"
-            )
+        if not self._feature_switch_on(area_id, app_id):
             return
 
         activity_actions = app.get("activity_actions", {})
@@ -774,6 +887,13 @@ class RuleEngine:
             )
 
             if conditions_met:
+                if is_environmental:
+                    # The area is dark again: a pending brightness turn-off no longer
+                    # applies, even when the enter actions below are skipped (cooldown,
+                    # transition already run); left armed, it would turn the lights
+                    # off in the dark
+                    self._cancel_exit_action_timeout(area_id)
+
                 # Check cooldown for "enter" actions
                 # For environmental triggers, use configurable environmental_check_interval
                 # For activity triggers, use fixed COOLDOWN_SECONDS
@@ -801,8 +921,10 @@ class RuleEngine:
                 )
 
                 if is_environmental:
-                    if not bypass_cooldown and not self._check_environmental_cooldown(
-                        area_id, "enter"
+                    if (
+                        not bypass_cooldown
+                        and not self_correction
+                        and not self._check_environmental_cooldown(area_id, "enter")
                     ):
                         self._stats["cooldown_blocks"] += 1
                         _LOGGER.debug(
@@ -828,25 +950,27 @@ class RuleEngine:
                     f"Conditions met for {area_id} (activity: {current_activity}), executing actions"
                 )
 
-                # Cancel any pending exit action timeout when conditions become met
-                # This handles the case where environment transitions back (e.g., bright→dark)
-                # before the exit timeout expires
-                if is_environmental:
-                    self._cancel_exit_action_timeout(area_id)
-
                 # Claimed before the await: an evaluation can start during the service call
                 if transition_entry is not None:
                     self._transition_runs[area_id] = transition_entry
 
-                success = await self.action_executor.execute_actions(
-                    actions,
-                    area_id,
-                    current_activity=current_activity,
-                    previous_activity=previous_activity,
-                )
+                success = False
+                try:
+                    success = await self.action_executor.execute_actions(
+                        actions,
+                        area_id,
+                        current_activity=current_activity,
+                        previous_activity=previous_activity,
+                    )
+                finally:
+                    # A self-correction that failed or was cancelled is still due
+                    if self_correction and not success:
+                        self._self_correction_due.add(area_id)
 
                 if success:
                     self._stats["successful_executions"] += 1
+                    # Lights turned on by any evaluation: the self-correction is done
+                    self._self_correction_due.discard(area_id)
 
                     # Update cooldown tracking based on trigger type
                     if is_environmental:
@@ -896,71 +1020,59 @@ class RuleEngine:
                 if is_environmental:
                     on_exit = action_config.get("on_exit", [])
                     if on_exit:
-                        # Check environmental cooldown for "exit" actions
-                        if not self._check_environmental_cooldown(area_id, "exit"):
-                            self._stats["cooldown_blocks"] += 1
+                        if (
+                            self.area_manager
+                            and self._has_lux_condition(conditions)
+                            and self.area_manager.get_area_illuminance(area_id) is None
+                        ):
+                            # No illuminance sensor: the sun alone never turns the
+                            # lights off, only an empty area does
                             _LOGGER.debug(
-                                f"Rule {area_id}:{current_activity} (environmental) exit actions in cooldown, skipping"
+                                f"Rule {area_id}:{current_activity}: no illuminance sensor, "
+                                f"the sun does not turn the lights off"
                             )
                             return
 
-                        # Get timeout duration from current activity
-                        timeout_seconds = 0
-                        if self.activity_tracker and hasattr(
-                            self.activity_tracker, "_activities"
-                        ):
-                            activity_data = self.activity_tracker._activities.get(
-                                current_activity, {}
-                            )
-                            timeout_seconds = activity_data.get("timeout_seconds", 0)
-                            # Ensure timeout_seconds is a number, not a Mock
-                            if not isinstance(timeout_seconds, (int, float)):
-                                timeout_seconds = 0
-
-                        if timeout_seconds > 0:
-                            _LOGGER.info(
-                                f"Environmental transition with conditions not met for {area_id} "
-                                f"(activity: {current_activity}), scheduling exit actions with {timeout_seconds}s timeout"
-                            )
-                            self._schedule_exit_action_timeout(
-                                area_id,
-                                on_exit,
-                                timeout_seconds,
-                                current_activity,
-                                previous_activity,
-                            )
-                        else:
-                            # No timeout configured, execute immediately (legacy behavior)
-                            _LOGGER.info(
-                                f"Environmental transition with conditions not met for {area_id} "
-                                f"(activity: {current_activity}), executing exit actions immediately (no timeout)"
-                            )
-
-                            success = await self.action_executor.execute_actions(
-                                on_exit,
-                                area_id,
-                                current_activity=current_activity,
-                                previous_activity=previous_activity,
-                            )
-
-                            if success:
-                                self._stats["successful_executions"] += 1
-                                # Update environmental cooldown for exit actions
-                                self._update_environmental_cooldown(area_id, "exit")
-
-                                self._last_actions[area_id] = {
-                                    "activity": current_activity,
-                                    "timestamp": dt_util.utcnow().isoformat(),
-                                    "actions": on_exit,
-                                    "action_type": "on_exit",
-                                }
-                                self._update_switch_last_action(area_id)
+                        # The delay is fixed (not the activity's timeout, which can be
+                        # 1 s) and no exit cooldown applies: the delay, the dead band
+                        # and the self-correction keep the lights from flapping
+                        _LOGGER.info(
+                            f"Environmental transition with conditions not met for {area_id} "
+                            f"(activity: {current_activity}), scheduling exit actions with "
+                            f"{ENVIRONMENTAL_EXIT_DELAY_SECONDS}s delay"
+                        )
+                        self._schedule_exit_action_timeout(
+                            area_id,
+                            on_exit,
+                            ENVIRONMENTAL_EXIT_DELAY_SECONDS,
+                            current_activity,
+                            previous_activity,
+                        )
 
         except Exception as err:
             _LOGGER.error(
                 f"Error evaluating app {app_id} for {area_id}:{current_activity}: {err}"
             )
             self._stats["failed_executions"] += 1
+
+    def _feature_switch_on(self, area_id: str, app_id: str) -> bool:
+        """Tell whether the area's switch for this app is on (a missing one is off)."""
+        switch_entity_id = f"switch.linus_brain_feature_{app_id}_{area_id}"
+        switch_state = self.hass.states.get(switch_entity_id)
+
+        if switch_state is None:
+            _LOGGER.debug(
+                f"Switch {switch_entity_id} not found, assuming app {app_id} is disabled for area {area_id}"
+            )
+            return False
+
+        if switch_state.state != "on":
+            _LOGGER.debug(
+                f"App {app_id} not enabled for area {area_id} (switch is {switch_state.state}), skipping execution"
+            )
+            return False
+
+        return True
 
     def _is_transition_state(self, activity_id: str | None) -> bool:
         """Tell whether an activity is a transition state (e.g. inactive)."""
@@ -978,8 +1090,8 @@ class RuleEngine:
 
         Environmental triggers do NOT use this method. Their cooldown is tracked in
         `_last_environmental_action` by `_check_environmental_cooldown()` /
-        `_update_environmental_cooldown()`, which use a configurable interval and keep
-        separate enter/exit timestamps.
+        `_update_environmental_cooldown()`, which use a configurable interval for the
+        turn-on; the exit timestamp is only a record.
 
         Args:
             area_id: Area ID
@@ -1006,9 +1118,11 @@ class RuleEngine:
         """
         Check if environmental-based action is in cooldown period.
 
-        Prevents rapid light flickering when environmental values (lux, temperature, etc.)
-        fluctuate near thresholds. Uses configurable environmental_check_interval from app_storage.
-        Tracks separate cooldowns for enter (lights ON) and exit (lights OFF) actions.
+        The enter cooldown is the minimum delay between two turn-ons for darkness:
+        environmental_check_interval from app_storage (default 30 s). Only "enter"
+        is checked: the brightness turn-off has its own fixed delay, the dead band
+        and the self-correction, and its "exit" timestamp is only a record (issue
+        #4); the self-correction uses _bright_off_pending, not this timestamp.
 
         Args:
             area_id: Area ID
@@ -1148,20 +1262,46 @@ class RuleEngine:
             )
             await asyncio.sleep(timeout_seconds)
 
+            verdict = self._exit_verdict(area_id)
+            while verdict == "rearm":
+                # Back inside the band, or no reading: the area is still bright,
+                # so no new became_bright will come to schedule an exit; dropping
+                # this one would lose it (issue #4, cause 4). Wait one more delay;
+                # at an expiry it turns off on "run", and is dropped on the other
+                # verdicts of _exit_verdict (switch off, area empty, no exit in the
+                # activity, lights already off, dark again); it also ends on the
+                # usual cancellations (dark reading, disable, shutdown). Turning
+                # the switch off does not cancel it by itself
+                _LOGGER.info(
+                    f"[EXIT_TIMEOUT] {area_id}: No reading above the bright limit, "
+                    f"waiting {timeout_seconds}s more"
+                )
+                self._exit_timeout_metadata[area_id] = {
+                    "start_time": dt_util.utcnow(),
+                    "duration": timeout_seconds,
+                }
+                await asyncio.sleep(timeout_seconds)
+                verdict = self._exit_verdict(area_id)
+
+            if verdict != "run":
+                _LOGGER.info(
+                    f"[EXIT_TIMEOUT] {area_id}: Timeout expired, exit actions dropped "
+                    f"({verdict})"
+                )
+                return
+
             _LOGGER.info(
                 f"[EXIT_TIMEOUT] {area_id}: Timeout expired, executing exit actions"
             )
 
-            success = await self.action_executor.execute_actions(
-                on_exit_actions,
-                area_id,
-                current_activity=current_activity,
-                previous_activity=previous_activity,
+            success = await self._turn_off_for_brightness(
+                area_id, on_exit_actions, current_activity, previous_activity
             )
 
             if success:
                 self._stats["successful_executions"] += 1
-                # Update environmental cooldown for exit actions
+                # A record of the last brightness turn-off: no cooldown reads it
+                # since issue #4, the self-correction uses _bright_off_pending
                 self._update_environmental_cooldown(area_id, "exit")
 
                 self._last_actions[area_id] = {
@@ -1171,12 +1311,6 @@ class RuleEngine:
                     "action_type": "on_exit",
                 }
                 self._update_switch_last_action(area_id)
-
-            # Clean up task tracking and metadata
-            if area_id in self._exit_timeout_tasks:
-                del self._exit_timeout_tasks[area_id]
-            if area_id in self._exit_timeout_metadata:
-                del self._exit_timeout_metadata[area_id]
 
         except asyncio.CancelledError:
             _LOGGER.debug(
@@ -1188,11 +1322,112 @@ class RuleEngine:
                 f"[EXIT_TIMEOUT] {area_id}: Error executing exit actions: {err}"
             )
             self._stats["failed_executions"] += 1
-            # Clean up on error
-            if area_id in self._exit_timeout_tasks:
+        finally:
+            # Only this task's own tracking: a newer exit may have replaced it
+            if self._exit_timeout_tasks.get(area_id) is asyncio.current_task():
                 del self._exit_timeout_tasks[area_id]
-            if area_id in self._exit_timeout_metadata:
-                del self._exit_timeout_metadata[area_id]
+                self._exit_timeout_metadata.pop(area_id, None)
+
+    def _exit_verdict(self, area_id: str) -> str:
+        """
+        Tell what a brightness exit does once its delay is over.
+
+        "run" turns the lights off, "rearm" waits one more delay; any other value
+        names why it is dropped. Five minutes is long enough for things to change,
+        so the exit checks again before acting (issue #4: the lights turn off once
+        the reading stays above the bright value for the delay):
+
+        - the area's switch turned off: the lights are left alone, as it promises;
+        - the area empty: its own action turns the lights off;
+        - the activity now has no exit in the app (occupied, in the default app,
+          has no actions at all): a turn-off there would leave the room dark,
+          since no turn-on for darkness exists in that activity to correct it;
+        - every light of the area already off (turned off by hand): nothing to
+          turn off, and a turn-off marked for a reading that judges it would
+          let a later dark reading suspend the area wrongly;
+        - the area dark again (a dark reading whose evaluation has not run yet,
+          or a suspension): no turn-off;
+        - with an illuminance sensor, a reading back at or under the bright limit
+          (a spike that fell back inside the band): "rearm";
+        - a rule on darkness and no reading (sensor unavailable): "rearm", the
+          sun alone does not turn the lights off, as in an area without sensor.
+        """
+        app_id = self._assignments.get(area_id, {}).get("app_id")
+        if not app_id or not self._feature_switch_on(area_id, app_id):
+            return "lighting switched off"
+        activity = (
+            self.activity_tracker.get_activity(area_id)
+            if self.activity_tracker
+            else None
+        )
+        if activity == ACTIVITY_EMPTY:
+            return "area empty"
+        action_config = self._activity_actions(app_id, activity)
+        if not action_config or not action_config.get("on_exit"):
+            return f"no exit in {activity}"
+        if not self.area_manager:
+            return "run"
+        if not self.area_manager.area_light_is_on(area_id):
+            return "lights already off"
+
+        env_state = self.area_manager.get_area_environmental_state(area_id)
+        if env_state.get("is_dark"):
+            return "dark again"
+        if self.area_manager.get_area_illuminance(area_id) is None:
+            conditions = action_config.get("conditions", [])
+            return "rearm" if self._has_lux_condition(conditions) else "run"
+        illuminance = env_state.get("illuminance")
+        bright_threshold = env_state.get("bright_threshold")
+        if (
+            isinstance(illuminance, (int, float))
+            and isinstance(bright_threshold, (int, float))
+            and illuminance <= bright_threshold
+        ):
+            return "rearm"
+        return "run"
+
+    def _activity_actions(
+        self, app_id: str, activity: str | None
+    ) -> dict[str, Any] | None:
+        """The app's configuration for an activity, None when it defines none."""
+        app = self.app_storage.get_app(app_id) if activity else None
+        if not app:
+            return None
+        config: dict[str, Any] | None = app.get("activity_actions", {}).get(activity)
+        return config
+
+    async def _turn_off_for_brightness(
+        self,
+        area_id: str,
+        on_exit_actions: list,
+        current_activity: str,
+        previous_activity: str | None,
+    ) -> bool:
+        """Run a brightness turn-off, marked for a reading that judges it (#4).
+
+        The marker is set before the call: a dark reading that comes while a slow
+        call still runs is the lamps going off. It stays when the call fails,
+        raises or is cancelled, since one bulb that fails makes the whole call
+        fail while the others went off. Unlike a marker that blocks a retry (a
+        failed action must lift it, learning-log #44), this one blocks nothing: it
+        only lets a later reading judge the turn-off.
+        """
+        self._bright_off_pending[area_id] = None
+        try:
+            result: bool = await self.action_executor.execute_actions(
+                on_exit_actions,
+                area_id,
+                current_activity=current_activity,
+                previous_activity=previous_activity,
+            )
+            return result
+        finally:
+            # Unless a reading during the call already judged it, or the area
+            # emptied meanwhile: a bright reading counts once the lamps settled
+            if area_id in self._bright_off_pending:
+                self._bright_off_pending[area_id] = dt_util.utcnow() + timedelta(
+                    seconds=BRIGHT_OFF_SETTLE_SECONDS
+                )
 
     def get_exit_timeout_remaining(self, area_id: str) -> float | None:
         """

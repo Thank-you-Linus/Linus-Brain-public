@@ -27,11 +27,25 @@ In brackets, the name of the Home Assistant entity concerned.
   to turn on area by area.
 - **Darkness threshold** (`dark_threshold`): below this light level, an area with an illuminance
   sensor is considered dark. 20 lx by default; you can change it in the integration options ("Dark
-  Lux Threshold"), and your value is the one automatic lighting uses. With the "Use Sun Elevation"
-  option (on by default), an area is also dark when the sun is less than 3° above the horizon,
-  whatever the light level. An area without an illuminance sensor depends on the sun alone: if the
-  option is off, it is never considered dark. The entity shows the shared value sent by the Linus
-  cloud, not your setting. It is not yet a threshold computed for your home.
+  Lux Threshold"), and your value is the one automatic lighting uses. While a light of the area is
+  on, the area becomes bright again only above this threshold + 130 lx (150 lx by default); in
+  between, it stays as it was, so the light of your lamps cannot make them turn off and on in a
+  loop. With every light of the area off, the threshold alone decides (decided on 9 November 2026).
+  Automatic lighting waits 5 minutes before turning the lights off because the area became bright,
+  and turns them off only if the light level is then still above that limit; otherwise it waits 5
+  more minutes, and gives up if the area is dark again or empty. A sensor that never goes above that
+  limit leaves the lights on until the area is empty. If a reading after such a turn-off is dark,
+  however long after, and the area has not been empty in between, your lamps were lighting the
+  sensor: the lights come back on and stay on until the area is empty. A bright reading means the
+  turn-off was right, but only from 2 minutes after it: before that, your lamps may still be going
+  out (decided on 9 November 2026). While the area is in the occupied activity (after 5 minutes of
+  movement by default), brightness does not turn the lights off: they turn off when the area
+  empties. With the "Use Sun Elevation" option (on by default), an area is also dark when the sun is
+  less than 3° above the horizon, whatever the light level. An area without an illuminance sensor
+  depends on the sun alone: if the option is off, it is never considered dark; the sun can turn its
+  lights on, never off: only an empty area does. The entity shows the threshold applied: your
+  setting, or 20 lx. It is not yet a threshold computed for your home. The activity entity
+  (`activity`) shows the two limits applied and whether turning off for brightness is suspended.
 - **Diagnostics and sync** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`): date of the last sync, state of the cloud connection, errors, monitored
   areas, rule triggers, and a button to sync now.
