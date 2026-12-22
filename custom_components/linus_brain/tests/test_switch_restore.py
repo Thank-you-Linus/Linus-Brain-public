@@ -14,6 +14,15 @@ from homeassistant.core import HomeAssistant, State
 from ..switch import LinusBrainFeatureSwitch
 
 
+@pytest.fixture(autouse=True)
+def _no_device_link():
+    """Skip device linking: it is tested on the real path in test_area_device_link.py."""
+    with patch(
+        f"{LinusBrainFeatureSwitch.__module__}.async_link_to_integration_device"
+    ):
+        yield
+
+
 @pytest.mark.asyncio
 async def test_feature_switch_restores_on_state(hass: HomeAssistant) -> None:
     """Test that feature switch restores to ON state after restart."""

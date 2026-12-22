@@ -24,6 +24,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN, get_area_device_info  # type: ignore[attr-defined]
+from .utils.device_link import async_link_to_integration_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -319,6 +320,13 @@ class LinusBrainFeatureSwitch(RestoreEntity, SwitchEntity):
     async def async_added_to_hass(self) -> None:
         """Run when entity is added to hass - restore state using RestoreEntity."""
         await super().async_added_to_hass()
+
+        # Link the area device under the main Linus Brain device
+        async_link_to_integration_device(
+            self.hass,
+            self._entry.entry_id,
+            self.registry_entry.device_id if self.registry_entry else None,
+        )
 
         # Try to restore previous state from Home Assistant
         last_state = await self.async_get_last_state()

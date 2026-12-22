@@ -503,6 +503,12 @@ def get_area_device_info(entry_id: str, area_id: str, area_name: str) -> dict:
     - Area context sensor
     - Feature switches (automatic_lighting, etc.)
 
+    The returned DeviceInfo carries no parent link: neither `via_device`
+    (deprecated in HA 2026.9, breaks in 2027.8) nor `via_device_id` (unknown
+    before HA 2026.8). The link to the main device is set through the device
+    registry by utils.device_link.async_link_to_integration_device, called by
+    each area entity once it is added.
+
     Args:
         entry_id: Config entry ID
         area_id: Home Assistant area ID
@@ -521,7 +527,6 @@ def get_area_device_info(entry_id: str, area_id: str, area_name: str) -> dict:
         "sw_version": manifest["version"],
         # Note: suggested_area removed - devices are assigned via device_registry migration
         # This prevents creating duplicate areas when area_id is a hash
-        "via_device": (DOMAIN, entry_id),  # Link to main integration device
         "configuration_url": f"{manifest['documentation']}/blob/master/docs/QUICKSTART.md",
     }
 

@@ -22,6 +22,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import instance_id as ha_instance_id
 
@@ -37,6 +38,7 @@ from .const import (
     LEGACY_CREDENTIAL_KEYS,
     RECOVERY_PROBE_INTERVAL,
     SUPABASE_URL,
+    get_integration_device_info,
 )
 from .coordinator import LinusBrainCoordinator
 from .services import async_setup_services, async_unload_services
@@ -654,6 +656,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Clean up presence/light-group entities orphaned by their removal
     # (superseded by Linus Dashboard's own native equivalents)
     await async_cleanup_orphaned_group_entities(hass, entry)
+
+    # Create the main Linus Brain device explicitly, before any platform.
+    # Invariant: the parent device exists before any area entity is added, at
+    # setup or later through DynamicEntityManager, because each area entity
+    # links its device to it (utils.device_link, which raises if it is missing).
+    # Same identifiers as the global sensors: an existing device is returned
+    # as is, no duplicate.
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        **get_integration_device_info(entry.entry_id),
+    )
 
     # Forward the setup to sensor platform
     _LOGGER.debug("Loading platforms: %s", PLATFORMS)

@@ -44,6 +44,7 @@ from .const import (
     get_integration_device_info,
 )
 from .coordinator import LinusBrainCoordinator
+from .utils.device_link import async_link_to_integration_device
 from .utils.dynamic_entity_manager import DynamicEntityManager
 
 _LOGGER = logging.getLogger(__name__)
@@ -521,7 +522,17 @@ class LinusAreaContextSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_info = get_area_device_info(  # type: ignore[assignment]
             entry.entry_id, area_id, area_name
         )
+        self._entry_id = entry.entry_id
         self._update_from_activity_tracker()
+
+    async def async_added_to_hass(self) -> None:
+        """Link the area device under the main Linus Brain device."""
+        await super().async_added_to_hass()
+        async_link_to_integration_device(
+            self.hass,
+            self._entry_id,
+            self.registry_entry.device_id if self.registry_entry else None,
+        )
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
@@ -1026,9 +1037,19 @@ class LinusInsightSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_info = get_area_device_info(  # type: ignore[assignment]
             entry.entry_id, area_id, area_name
         )
+        self._entry_id = entry.entry_id
 
         # Initial update
         self._update_from_insights()
+
+    async def async_added_to_hass(self) -> None:
+        """Link the area device under the main Linus Brain device."""
+        await super().async_added_to_hass()
+        async_link_to_integration_device(
+            self.hass,
+            self._entry_id,
+            self.registry_entry.device_id if self.registry_entry else None,
+        )
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
