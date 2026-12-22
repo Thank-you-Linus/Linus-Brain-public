@@ -1,30 +1,35 @@
 # Linus Brain
 
-**Apprenez les habitudes de votre maison et automatisez intelligemment.**
+**L'activité de chaque zone de votre maison, et un éclairage automatique que vous activez zone par zone.**
 
-Linus Brain transforme votre Home Assistant en système intelligent qui apprend de vos patterns de vie pour générer des automatisations pertinentes.
+Linus Brain suit l'activité de vos zones à partir de vos capteurs et, si vous l'activez, allume et
+éteint leurs lumières. Ce qu'il fait dès le jour 1, après 4 semaines de données, et ce qui n'est pas
+encore disponible : [la promesse](https://github.com/Thank-you-Linus/Linus-Brain-public/blob/master/custom_components/linus_brain/PROMESSE.md).
 
-## ✨ Fonctionnalités
+## ✨ Disponible dès le jour 1
 
-- 🏠 **Détection automatique** des capteurs de présence, mouvement et activité
-- 📊 **Calcul intelligent** du score de présence par pièce
-- ☁️ **Synchronisation cloud** pour apprentissage IA (optionnel)
-- 🎯 **Configuration simple** via l'interface utilisateur
-- 📈 **Capteurs de diagnostic** pour suivre le fonctionnement
+- 📊 **Activité par zone** : quatre niveaux d'activité (vide, inactive, mouvement, occupée), à
+  partir de vos détecteurs de mouvement, de présence et de vos lecteurs multimédias
+- 💡 **Éclairage automatique** par zone, **désactivé par défaut**, à activer zone par zone
+- 🌗 **Seuil d'obscurité** réglable dans les options (20 lx par défaut)
+- 📈 **Diagnostics et synchro** pour suivre le fonctionnement
+- 🔌 **Fonctionnement sans cloud** : le suivi d'activité et l'éclairage continuent si le cloud
+  Linus est injoignable
 
 ## 📋 Prérequis
 
 - Home Assistant 2024.12.0 ou plus récent
-- Compte Supabase gratuit (pour le cloud learning)
 - Entités assignées à des zones dans Home Assistant
+- Accepter le [Contrat de confiance](https://thankyou-linus.com/contrat-de-confiance-linus-brain/) à
+  l'installation : la connexion au cloud Linus est incluse, aucune adresse ni clé à saisir
 
 ## 🚀 Installation
 
 1. Installer via HACS
 2. Redémarrer Home Assistant
-3. Configuration → Intégrations → Ajouter "Linus Brain"
-4. Suivre le guide de configuration
+3. Paramètres → Appareils et services → Ajouter « Linus Brain »
+4. Lire et accepter le Contrat de confiance
 
 ## 📚 Documentation
 
-[Guide complet](https://github.com/Thank-you-Linus/Linus-Brain#readme)
+[Présentation complète sur le dépôt public](https://github.com/Thank-you-Linus/Linus-Brain-public#readme)
