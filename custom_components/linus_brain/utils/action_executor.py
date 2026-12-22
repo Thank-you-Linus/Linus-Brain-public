@@ -8,7 +8,7 @@ Supports light control, scene activation, and generic service calls.
 import logging
 from typing import Any
 
-from homeassistant.components.light import ColorMode
+from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -140,17 +140,30 @@ class ActionExecutor:
                 f"Filtered entities: {len(filtered_entities)} in state '{required_state}'"
             )
 
-        # HA turns a negative step on a light without brightness into a turn_off
+        # HA turns a negative step into a turn_off on an on/off light, on a light
+        # at or below the step and on a light of unknown brightness. A group would
+        # send its average back to every member, so it is expanded first.
         if (
             domain == "light"
             and service_name == "turn_on"
             and self._is_brightness_decrease(service_data)
         ):
-            dimmable = self._drop_non_dimmable(service_data.get("entity_id", []))
+            targets = self._expand_groups(service_data.get("entity_id", []))
+            if "filter_entities_by_state" in action:
+                targets = self._filter_entities_by_state(
+                    targets, action["filter_entities_by_state"]
+                )
+            dimmable = self._drop_non_dimmable(targets)
             if not dimmable:
                 _LOGGER.debug("Skipping brightness decrease: no dimmable light")
                 return
-            service_data["entity_id"] = dimmable
+            kept = self._drop_at_floor(dimmable, service_data)
+            if not kept:
+                _LOGGER.debug(
+                    "Skipping brightness decrease: every light at or below the step"
+                )
+                return
+            service_data["entity_id"] = kept
 
         _LOGGER.debug(
             f"Calling service {domain}.{service_name} with data: {service_data}"
@@ -244,6 +257,94 @@ class ActionExecutor:
                 and members
                 and targeted.issuperset(members)
             ):
+                continue
+            kept.append(entity_id)
+        return kept
+
+    def _expand_groups(self, entity_ids: list[str] | str) -> list[str]:
+        """
+        Replace each group by its members, recursively, without duplicates.
+
+        Used for a brightness decrease only: HA steps a group from its average
+        brightness and the group sends the result to every member, which would
+        raise a weak member or turn every member off.
+
+        Args:
+            entity_ids: Single entity_id or list of entity_ids
+
+        Returns:
+            The entity_ids with groups replaced by their members, in order
+        """
+        if isinstance(entity_ids, str):
+            entity_ids = [entity_ids]
+
+        expanded: list[str] = []
+        seen: set[str] = set()
+
+        def visit(entity_id: str) -> None:
+            if entity_id in seen:
+                return
+            seen.add(entity_id)
+            state = self.hass.states.get(entity_id)
+            members = state.attributes.get(ATTR_ENTITY_ID) if state else None
+            if isinstance(members, list | tuple | set | frozenset) and members:
+                ordered = (
+                    members if isinstance(members, list | tuple) else sorted(members)
+                )
+                for member in ordered:
+                    visit(member)
+                return
+            expanded.append(entity_id)
+
+        for entity_id in entity_ids:
+            visit(entity_id)
+        return expanded
+
+    @staticmethod
+    def _brightness_after_step(brightness: Any, service_data: dict[str, Any]) -> int:
+        """
+        Brightness HA gives a light for a relative step, before clamping.
+
+        Copies homeassistant.components.light.async_handle_light_on_service
+        (HA 2026.2.3): an unknown or zero brightness counts as 0, and a result
+        of 0 or less makes HA turn the light off.
+        """
+        current = brightness if isinstance(brightness, int | float) else 0
+        if "brightness_step" in service_data:
+            return int(current + int(service_data["brightness_step"]))
+        brightness_pct = round(current / 255 * 100)
+        return round(
+            (brightness_pct + float(service_data["brightness_step_pct"])) / 100 * 255
+        )
+
+    def _drop_at_floor(
+        self, entity_ids: list[str] | str, service_data: dict[str, Any]
+    ) -> list[str]:
+        """
+        Remove lights a negative step would turn off.
+
+        Args:
+            entity_ids: Single entity_id or list of entity_ids
+            service_data: The light.turn_on data holding the step
+
+        Returns:
+            List of entity_ids the step leaves on
+        """
+        if isinstance(entity_ids, str):
+            entity_ids = [entity_ids]
+
+        kept = []
+        for entity_id in entity_ids:
+            state = self.hass.states.get(entity_id)
+            brightness = (
+                state.attributes.get(ATTR_BRIGHTNESS)
+                if state and state.state == "on"
+                else None
+            )
+            if self._brightness_after_step(brightness, service_data) <= 0:
+                _LOGGER.debug(
+                    f"Not dimming {entity_id}: brightness at or below the step"
+                )
                 continue
             kept.append(entity_id)
         return kept

@@ -12,7 +12,9 @@ ONOFF = "light.evier"
 GROUP = "light.all_lights"
 
 STATES = {
-    DIMMABLE: State(DIMMABLE, "on", {"supported_color_modes": ["brightness"]}),
+    DIMMABLE: State(
+        DIMMABLE, "on", {"supported_color_modes": ["brightness"], "brightness": 200}
+    ),
     ONOFF: State(ONOFF, "on", {"supported_color_modes": ["onoff"]}),
     GROUP: State(
         GROUP,
@@ -109,3 +111,168 @@ async def test_explicit_entity_id_is_not_rewritten(hass):
     await _executor(hass, []).execute_actions([action], "area")
 
     assert _sent(hass) == [DIMMABLE, GROUP]
+
+
+# --- TK-411: a negative step never turns a dimmable light off ------------------
+#
+# HA 2026.2.3 (light/__init__.py, async_handle_light_on_service) computes the new
+# brightness from the current one (0 when off or unknown) and calls turn_off when
+# it reaches 0. The dim must leave such a light alone instead.
+
+WEAK = "light.weak"
+OUTSIDE = "light.outside"
+KEPT_GROUP = "light.kept_group"
+
+
+def _light(light_id, brightness, state="on", members=None):
+    attributes = {"supported_color_modes": ["brightness"]}
+    if brightness is not None:
+        attributes["brightness"] = brightness
+    if members is not None:
+        attributes["entity_id"] = members
+    return State(light_id, state, attributes)
+
+
+def _with(hass, *states):
+    known = {**STATES, **{s.entity_id: s for s in states}}
+    hass.states.get = MagicMock(side_effect=known.get)
+
+
+@pytest.mark.parametrize(
+    ("step", "brightness"),
+    [
+        ({"brightness_step_pct": -10}, 26),  # 10.2 % rounds to 10 %: HA turns it off
+        ({"brightness_step_pct": -10}, 25),
+        ({"brightness_step_pct": -10}, 1),
+        ({"brightness_step": -25}, 25),
+    ],
+)
+async def test_negative_step_spares_light_at_or_below_the_step(hass, step, brightness):
+    _with(hass, _light(WEAK, brightness))
+
+    assert await _executor(hass, [WEAK]).execute_actions([_action(step)], "area")
+
+    hass.services.async_call.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("step", "brightness"),
+    [({"brightness_step_pct": -10}, 27), ({"brightness_step": -25}, 26)],
+)
+async def test_negative_step_dims_light_just_above_the_step(hass, step, brightness):
+    _with(hass, _light(WEAK, brightness))
+
+    await _executor(hass, [WEAK]).execute_actions([_action(step)], "area")
+
+    assert _sent(hass) == [WEAK]
+
+
+async def test_negative_step_spares_light_of_unknown_brightness(hass):
+    _with(hass, _light(WEAK, None))
+
+    await _executor(hass, [DIMMABLE, WEAK]).execute_actions(
+        [_action({"brightness_step_pct": -10})], "area"
+    )
+
+    assert _sent(hass) == [DIMMABLE]
+
+
+async def test_negative_step_with_every_light_at_floor_calls_nothing(hass):
+    _with(hass, _light(WEAK, 20), _light(OUTSIDE, None))
+
+    assert await _executor(hass, [WEAK, OUTSIDE, ONOFF]).execute_actions(
+        [_action({"brightness_step_pct": -10})], "area"
+    )
+
+    hass.services.async_call.assert_not_called()
+
+
+@pytest.mark.parametrize("container", [list, tuple, set, frozenset])
+async def test_kept_group_above_the_step_does_not_touch_a_weak_member(hass, container):
+    """The group would send its average (150) back to the weak member: expand it."""
+    _with(
+        hass,
+        _light(WEAK, 20),
+        _light(OUTSIDE, 200),
+        _light(KEPT_GROUP, 150, members=container([DIMMABLE, WEAK, OUTSIDE])),
+    )
+
+    await _executor(hass, [DIMMABLE, WEAK, KEPT_GROUP]).execute_actions(
+        [_action({"brightness_step_pct": -10})], "area"
+    )
+
+    assert _sent(hass) == [DIMMABLE, OUTSIDE]
+
+
+@pytest.mark.parametrize("container", [list, tuple, set, frozenset])
+async def test_kept_group_at_floor_is_expanded_not_turned_off(hass, container):
+    """A weak average would turn every member off, on/off relay included.
+
+    Hue exposes its grouped_light members as a set: expanded in sorted order.
+    """
+    _with(
+        hass,
+        _light(WEAK, 5),
+        _light(OUTSIDE, 200),
+        _light(KEPT_GROUP, 20, members=container([DIMMABLE, WEAK, ONOFF, OUTSIDE])),
+    )
+
+    await _executor(hass, [KEPT_GROUP]).execute_actions(
+        [_action({"brightness_step_pct": -10})], "area"
+    )
+
+    expected = [DIMMABLE, OUTSIDE]
+    assert _sent(hass) == (expected if container in (list, tuple) else sorted(expected))
+
+
+async def test_group_expansion_skips_off_and_onoff_members(hass):
+    _with(
+        hass,
+        _light(WEAK, 200, state="off"),
+        _light(KEPT_GROUP, 200, members=[DIMMABLE, WEAK, ONOFF, OUTSIDE]),
+        _light(OUTSIDE, 200),
+    )
+    action = {
+        **_action({"brightness_step_pct": -10}),
+        "filter_entities_by_state": "on",
+    }
+
+    await _executor(hass, [KEPT_GROUP]).execute_actions([action], "area")
+
+    assert _sent(hass) == [DIMMABLE, OUTSIDE]
+
+
+async def test_group_expansion_handles_nested_and_cyclic_groups(hass):
+    inner = "light.inner_group"
+    _with(
+        hass,
+        _light(OUTSIDE, 200),
+        _light(inner, 200, members=[OUTSIDE, KEPT_GROUP, DIMMABLE]),
+        _light(KEPT_GROUP, 200, members=[DIMMABLE, inner]),
+    )
+
+    await _executor(hass, [KEPT_GROUP, DIMMABLE]).execute_actions(
+        [_action({"brightness_step_pct": -10})], "area"
+    )
+
+    assert _sent(hass) == [DIMMABLE, OUTSIDE]
+
+
+async def test_positive_step_keeps_the_group(hass):
+    _with(hass, _light(KEPT_GROUP, 20, members=[DIMMABLE, OUTSIDE]))
+
+    await _executor(hass, [DIMMABLE, KEPT_GROUP]).execute_actions(
+        [_action({"brightness_step_pct": 10})], "area"
+    )
+
+    assert _sent(hass) == [DIMMABLE, KEPT_GROUP]
+
+
+async def test_positive_step_ignores_the_floor(hass):
+    _with(hass, _light(WEAK, 10))
+
+    await _executor(hass, [WEAK]).execute_actions(
+        [_action({"brightness_step_pct": 10})], "area"
+    )
+
+    assert _sent(hass) == [WEAK]

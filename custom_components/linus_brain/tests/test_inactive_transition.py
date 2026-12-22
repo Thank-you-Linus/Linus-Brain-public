@@ -14,6 +14,7 @@ from ..coordinator import LinusBrainCoordinator
 from ..utils.activity_tracker import ActivityTracker
 from ..utils.app_storage import AppStorage
 from ..utils.condition_evaluator import ConditionEvaluator
+from ..utils.event_listener import EventListener
 from ..utils.rule_engine import COOLDOWN_SECONDS, RuleEngine
 
 
@@ -368,7 +369,9 @@ async def lighting(hass, activity_tracker_with_inactive, mock_condition_evaluato
     hass.services.async_register("light", "turn_on", record)
     hass.services.async_register("light", "turn_off", record)
     hass.states.async_set(SWITCH, "on")
-    hass.states.async_set(DIMMABLE, "on", {"supported_color_modes": ["brightness"]})
+    hass.states.async_set(
+        DIMMABLE, "on", {"supported_color_modes": ["brightness"], "brightness": 200}
+    )
     hass.states.async_set(ONOFF, "on", {"supported_color_modes": ["onoff"]})
     hass.states.async_set(
         GROUP,
@@ -594,3 +597,50 @@ async def test_inactive_to_empty_turns_everything_off(lighting):
 
     assert lighting.calls[0]["service"] == "turn_off"
     assert set(lighting.calls[0]["entity_id"]) == {DIMMABLE, ONOFF}
+
+
+# --- TK-411: the dim never turns a weak light off, whatever triggers it ---------
+
+ILLUMINANCE = "sensor.kitchen_illuminance"
+
+
+@pytest.mark.parametrize("brightness", [20, None])
+async def test_light_at_floor_stays_on_until_empty(hass, lighting, brightness):
+    """At or below the step, or unknown: no command until empty turns it off."""
+    attributes = {"supported_color_modes": ["brightness"]}
+    if brightness is not None:
+        attributes["brightness"] = brightness
+    hass.states.async_set(DIMMABLE, "on", attributes)
+
+    await lighting.enter("inactive")
+    assert _dims(lighting.calls) == []
+
+    await lighting.enter("empty")
+    assert lighting.calls[-1]["service"] == "turn_off"
+    assert DIMMABLE in lighting.calls[-1]["entity_id"]
+
+
+async def test_falling_illuminance_readings_dim_only_once(hass, lighting):
+    """The real EventListener on the HA bus: the dim lowers the lux, lux re-evaluates."""
+    lighting.tracker._activities["inactive"]["timeout_seconds"] = 60
+    lighting.coordinator.area_manager.get_entity_area = MagicMock(return_value=AREA)
+    listener = EventListener(hass, lighting.coordinator)
+    # The debounce only groups readings together: without it is the worst case
+    listener._debounce_interval = 0
+    hass.states.async_set(ILLUMINANCE, "22", {"device_class": "illuminance"})
+    await listener.async_start_listening()
+    try:
+        await lighting.enter("inactive")
+        triggers = lighting.engine._stats["total_triggers"]
+
+        for i, lux in enumerate(["18", "14", "10", "6", "2"]):
+            if i == 2:
+                lighting.expire_cooldowns()
+            hass.states.async_set(ILLUMINANCE, lux, {"device_class": "illuminance"})
+            await hass.async_block_till_done()
+
+        # Every reading reached the rule engine, and none replayed the dim
+        assert lighting.engine._stats["total_triggers"] == triggers + 5
+        assert len(_dims(lighting.calls)) == 1
+    finally:
+        await listener.async_stop_listening()
