@@ -180,7 +180,10 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
         """
-        Ask for the trust contract again, then reload the entry.
+        Ask for the trust contract again, then reload the entry once.
+
+        A loaded entry is reloaded by its own update listener when its data
+        changes; only an entry without one (setup failed) is reloaded here.
 
         A consent date already present is never overwritten: the learning
         phase starts at the first acceptance.
@@ -207,6 +210,12 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_CONTRACT_VERSION: CONTRACT_VERSION,
                 }
                 data.setdefault(CONF_CONTRACT_ACCEPTED_AT, dt_util.utcnow().isoformat())
+                if entry.update_listeners:
+                    # A loaded entry reloads itself from its update listener
+                    # (async_reload_entry): reloading here as well would set
+                    # it up twice (TK-929).
+                    self.hass.config_entries.async_update_entry(entry, data=data)
+                    return self.async_abort(reason="reauth_successful")
                 return self.async_update_reload_and_abort(entry, data=data)
             errors["base"] = "consent_required"
 

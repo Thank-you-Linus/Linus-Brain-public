@@ -654,18 +654,25 @@ async def async_unload_services(hass: HomeAssistant) -> None:
     Args:
         hass: Home Assistant instance
     """
-    hass.services.async_remove(DOMAIN, SERVICE_SYNC_NOW)
-    hass.services.async_remove(DOMAIN, SERVICE_FETCH_RULES)
-    hass.services.async_remove(DOMAIN, SERVICE_SEND_AREA_UPDATE)
-    hass.services.async_remove(DOMAIN, SERVICE_RELOAD_RULES)
-    hass.services.async_remove(DOMAIN, SERVICE_SIMULATE_ACTIVITY)
-    hass.services.async_remove(DOMAIN, SERVICE_LOAD_RULE_FROM_CLOUD)
-    hass.services.async_remove(DOMAIN, SERVICE_DEBUG_AREA_STATUS)
-    hass.services.async_remove(DOMAIN, SERVICE_DEBUG_SYSTEM_OVERVIEW)
-    hass.services.async_remove(DOMAIN, SERVICE_DEBUG_VALIDATE_AREA)
-    hass.services.async_remove(DOMAIN, SERVICE_DEBUG_EXPORT_DATA)
-    hass.services.async_remove(DOMAIN, SERVICE_DEBUG_RESET_METRICS)
-    hass.services.async_remove(DOMAIN, SERVICE_DEBUG_ACTIVITIES)
-    hass.services.async_remove(DOMAIN, SERVICE_RESET_APP_PREFERENCES)
+    for service in (
+        SERVICE_SYNC_NOW,
+        SERVICE_FETCH_RULES,
+        SERVICE_SEND_AREA_UPDATE,
+        SERVICE_RELOAD_RULES,
+        SERVICE_SIMULATE_ACTIVITY,
+        SERVICE_LOAD_RULE_FROM_CLOUD,
+        SERVICE_DEBUG_AREA_STATUS,
+        SERVICE_DEBUG_SYSTEM_OVERVIEW,
+        SERVICE_DEBUG_VALIDATE_AREA,
+        SERVICE_DEBUG_EXPORT_DATA,
+        SERVICE_DEBUG_RESET_METRICS,
+        SERVICE_DEBUG_ACTIVITIES,
+        SERVICE_RESET_APP_PREFERENCES,
+    ):
+        # Idempotent: the reload of the config entry manager runs both
+        # async_unload_entry and the entry's on_unload callbacks, and each
+        # one unloads the services; removing an unknown one logs a warning.
+        if hass.services.has_service(DOMAIN, service):
+            hass.services.async_remove(DOMAIN, service)
 
     _LOGGER.info("Linus Brain services unregistered")

@@ -6,6 +6,8 @@ It uses Home Assistant's DataUpdateCoordinator pattern to:
 - Aggregate area presence data every 15 minutes (heartbeat)
 - Provide a central point for data access
 - Handle update errors gracefully
+- Resolve the cloud identity of the installation, one request at a time per
+  Home Assistant (lock shared by every coordinator, in hass.data)
 """
 
 import asyncio
@@ -40,6 +42,10 @@ _LOGGER = logging.getLogger(__name__)
 # - ActivityTracker timeout handlers
 # - Manual service calls
 UPDATE_INTERVAL = None
+
+# hass.data key of the identity lock shared by every coordinator of one Home
+# Assistant (one installation, one cloud identity)
+IDENTITY_LOCK_KEY = "linus_brain_identity_lock"
 
 
 # Server setting named by the single warning of a refused identity
@@ -104,7 +110,13 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
         # cloud round-trip)
         self._instance_store = InstanceStore(hass)
         self._identity_loaded: bool = False
-        self._identity_lock = asyncio.Lock()
+        # Shared by every coordinator of this Home Assistant: two setups of
+        # the same installation side by side must not ask for two identities
+        # (two anonymous users, the second one refused 42501, TK-929). The
+        # second one waits, then adopts the identity the first one saved.
+        self._identity_lock: asyncio.Lock = hass.data.setdefault(
+            IDENTITY_LOCK_KEY, asyncio.Lock()
+        )
         self._recovery_secret: str | None = None
         # The local instance_id was confirmed by the cloud for this identity
         self._instance_verified: bool = False

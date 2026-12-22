@@ -787,14 +787,18 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """
-    Reload config entry.
+    Reload the config entry after an update of its options or data.
 
-    Called when the user updates the configuration.
+    The reload goes through Home Assistant's config entry manager, which
+    unloads then sets up the entry under its reload lock: two reloads asked at
+    once run one after the other, never side by side. Calling
+    async_unload_entry / async_setup_entry here directly ran a second setup
+    next to the manager's one (two coordinators, two rule engines, two
+    identity requests, TK-929).
 
     Args:
         hass: Home Assistant instance
         entry: Config entry to reload
     """
     _LOGGER.info("Reloading Linus Brain integration")
-    await async_unload_entry(hass, entry)
-    await async_setup_entry(hass, entry)
+    hass.config_entries.async_schedule_reload(entry.entry_id)
