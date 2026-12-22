@@ -69,6 +69,8 @@ class TestButtonTranslations:
         class MockCoordinator:
             def __init__(self, hass_instance: HomeAssistant):
                 self.hass = hass_instance
+                self.identity_state = "ok"
+                self.identity_reason = None
 
             async def async_config_entry_first_refresh(self):
                 pass
@@ -122,6 +124,8 @@ class TestSensorTranslations:
         class MockCoordinator:
             def __init__(self, hass_instance: HomeAssistant):
                 self.hass = hass_instance
+                self.identity_state = "ok"
+                self.identity_reason = None
                 self.supabase_url = "https://test.supabase.co"
                 self.error_count = 0
                 self.sync_count = 1
@@ -192,6 +196,8 @@ class TestSensorTranslations:
         class MockCoordinator:
             def __init__(self, hass_instance: HomeAssistant):
                 self.hass = hass_instance
+                self.identity_state = "ok"
+                self.identity_reason = None
                 self.supabase_url = "https://test.supabase.co"
                 self.error_count = 0
                 self.sync_count = 1
@@ -388,6 +394,8 @@ class TestSwitchTranslations:
         class MockCoordinator:
             def __init__(self, hass_instance):
                 self.hass = hass_instance
+                self.identity_state = "ok"
+                self.identity_reason = None
                 self.area_manager = MockAreaManager()
                 self.feature_flag_manager = MagicMock()
                 self.feature_flag_manager.get_feature_definitions.return_value = {

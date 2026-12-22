@@ -7,9 +7,40 @@ This module contains all constant values used throughout the integration.
 # Integration domain
 DOMAIN = "linus_brain"
 
+# Cloud destination, fixed by the integration: nothing to type at install.
+#
+# "No common key" (TK-194) reads as: no key to enter, and no common key that
+# opens any data. The only key shipped is the project's publishable key:
+# common to every copy and public (it sits in the public repository), it only
+# serves auth/v1/signup. Every data request needs the access token of the
+# anonymous identity that belongs to each home (anon role matrix of TK-193,
+# proved by its A/B script: the common key alone is refused on every object).
+# Never put a service_role / secret key here: a test refuses it.
+SUPABASE_URL = "https://jbagujmkoyprneyevgqh.supabase.co"
+SUPABASE_PUBLIC_KEY = "sb_publishable_GkS2OGn0_bFC9ZSaBCSt-g_9sH9u97S"
+
+# Values of the `identity` attribute of sensor.linus_brain_cloud_health
+# (coordinator.identity_state): the single definition, imported elsewhere
+IDENTITY_OK = "ok"
+IDENTITY_UNKNOWN = "unknown"
+IDENTITY_REFUSED = "refused"
+IDENTITY_NO_CONSENT = "no_consent"
+# States in which nothing is sent to the cloud
+IDENTITY_BLOCKING_STATES = (IDENTITY_REFUSED, IDENTITY_NO_CONSENT)
+
+# Uniqueness basis of a config entry: one entry per Home Assistant
+# installation, identified by homeassistant.helpers.instance_id (core.uuid).
+# Used as the config entry unique_id, without any network request.
+CONFIG_ENTRY_UNIQUE_ID_BASIS = "ha_installation_id"
+
+# Config entry version: 2 drops the typed Supabase URL and key (TK-194)
+CONFIG_ENTRY_VERSION = 2
+
 # Configuration keys
+# Legacy (config entry v1 only): read by the v1 -> v2 migration, never written
 CONF_SUPABASE_URL = "supabase_url"
 CONF_SUPABASE_KEY = "supabase_key"
+LEGACY_CREDENTIAL_KEYS = (CONF_SUPABASE_URL, CONF_SUPABASE_KEY, "url", "api_key")
 CONF_USE_SUN_ELEVATION = "use_sun_elevation"
 CONF_DARK_LUX_THRESHOLD = "dark_lux_threshold"
 CONF_INACTIVE_TIMEOUT = "inactive_timeout"

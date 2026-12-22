@@ -54,8 +54,7 @@ from ..const import (
     CONF_CONTRACT_ACCEPTED,
     CONF_CONTRACT_ACCEPTED_AT,
     CONF_CONTRACT_VERSION,
-    CONF_SUPABASE_KEY,
-    CONF_SUPABASE_URL,
+    CONFIG_ENTRY_VERSION,
     CONTRACT_VERSION,
     DOMAIN,
     RECOVERY_PROBE_INTERVAL,
@@ -96,6 +95,7 @@ FAILURE_MODES = ["timeout", "http_503"]
 
 HA_UUID = "ha-installation-uuid-degraded"
 INSTANCE_ID = "cloud-instance-uuid-degraded"
+NEW_INSTANCE_ID = "cloud-instance-uuid-new"
 USER_ID = "user-degraded-0001"
 
 AREA_NAME = "Salon"
@@ -135,7 +135,8 @@ class _FakeResponse:
     def __init__(self, status: int, payload: Any = None, text: str = "") -> None:
         self.status = status
         self._payload = payload
-        self._text = text
+        # The auth answers and the PostgREST errors are read through text()
+        self._text = text or ("" if payload is None else json.dumps(payload))
 
     async def json(self) -> Any:
         """Return the decoded JSON payload."""
@@ -166,10 +167,24 @@ class FakeCloud:
     TimeoutError) or "http_503" (every call answers 503). Making the database
     fall or come back is one assignment. Every call is journaled with the mode
     that served it, so a test can prove which traffic actually reached the cloud.
+
+    `identity` is what the cloud answers about this installation while it is
+    up: "ok" (anonymous signup and register_instance succeed), a refusal of the
+    signup ("captcha_failed", "anonymous_disabled", "signup_4xx"), a 42501 on
+    register_instance ("refused_42501"), "unknown_instance" (the instance
+    kept locally is not attached to this identity — row released or attached
+    elsewhere: the cloud answers [], reclaim with the secret gets it back),
+    "row_deleted" (the row is gone: [], reclaim refused, register creates
+    NEW_INSTANCE_ID), "reclaim_refused" (reclaim 42501, register succeeds) or
+    "reclaim_lost" (the reclaim answer is lost once with a 503, then "ok"),
+    "detached_reclaim_lost" (instance released, register refused, first
+    reclaim answered 503, then reclaim succeeds).
     """
 
     def __init__(self) -> None:
         self.mode = "ok"
+        self.identity = "ok"
+        self.signups = 0
         self.insight_threshold = INSIGHT_BEFORE
         self.journal: list[dict[str, Any]] = []
         self.received_light_actions: list[dict[str, Any]] = []
@@ -221,7 +236,68 @@ class FakeCloud:
 
         return self._route(verb, path, body)
 
+    def _route_auth(self, verb: str, path: str) -> _FakeResponse:
+        if path == "/auth/v1/health":
+            return _FakeResponse(200, {"name": "GoTrue"})
+        if path == "/auth/v1/signup":
+            refusals = {
+                "captcha_failed": (400, {"error_code": "captcha_failed"}),
+                "anonymous_disabled": (
+                    422,
+                    {"error_code": "anonymous_provider_disabled"},
+                ),
+                "signup_4xx": (400, {"msg": "Bad request"}),
+            }
+            if self.identity in refusals:
+                status, payload = refusals[self.identity]
+                return _FakeResponse(status, payload)
+            self.signups += 1
+        # signup or token refresh: a fresh anonymous session
+        return _FakeResponse(
+            200,
+            {
+                "access_token": f"access-{len(self.journal)}",
+                "refresh_token": f"refresh-{len(self.journal)}",
+                "expires_in": 3600,
+                "user": {"id": "anon-user", "is_anonymous": True},
+            },
+        )
+
     def _route(self, verb: str, path: str, body: Any) -> _FakeResponse:
+        if path.startswith("/auth/v1/"):
+            return self._route_auth(verb, path)
+
+        if path in ("rpc/register_instance", "rpc/reclaim_instance"):
+            denied = {"refused_42501"}
+            if path == "rpc/register_instance":
+                # the row belongs to no one (released): register refuses it
+                denied |= {"detached_reclaim_lost", "detached_register_denied"}
+            if path == "rpc/reclaim_instance":
+                denied |= {"row_deleted", "reclaim_refused"}
+            if self.identity in denied:
+                return _FakeResponse(
+                    401, {"code": "42501", "message": "permission denied"}
+                )
+            if path == "rpc/reclaim_instance":
+                if self.identity == "reclaim_lost":
+                    self.identity = "ok"
+                    return _FakeResponse(503, text="Service Unavailable")
+                if self.identity == "detached_reclaim_lost":
+                    self.identity = "detached_register_denied"
+                    return _FakeResponse(503, text="Service Unavailable")
+                return _FakeResponse(
+                    200,
+                    {"instance_id": INSTANCE_ID, "recovery_secret": "secret-reclaimed"},
+                )
+            if self.identity == "row_deleted":
+                return _FakeResponse(
+                    200,
+                    {"instance_id": NEW_INSTANCE_ID, "recovery_secret": "secret-new"},
+                )
+            return _FakeResponse(
+                200, {"instance_id": INSTANCE_ID, "recovery_secret": "secret-x"}
+            )
+
         if verb == "PATCH":
             return _FakeResponse(204)
 
@@ -233,6 +309,13 @@ class FakeCloud:
             return _FakeResponse(200, None)
 
         if path == "ha_instances":
+            if self.identity in (
+                "unknown_instance",
+                "row_deleted",
+                "detached_reclaim_lost",
+                "detached_register_denied",
+            ):
+                return _FakeResponse(200, [])
             return _FakeResponse(200, [{"instance_id": INSTANCE_ID}])
         if path == "area_insights":
             return _FakeResponse(200, [self.insight_row()])
@@ -456,11 +539,9 @@ def _register_entry(
     """Register the integration's config entry, not yet set up."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data={
-            CONF_SUPABASE_URL: "https://example.supabase.co",
-            CONF_SUPABASE_KEY: "fake-key",
-            **(extra_data or {}),
-        },
+        version=CONFIG_ENTRY_VERSION,
+        unique_id=HA_UUID,
+        data={CONF_CONTRACT_ACCEPTED: True, **(extra_data or {})},
         options={},
     )
     entry.add_to_hass(hass)
@@ -1101,6 +1182,363 @@ class TestCloudRecovery:
         assert loaded["value"] == {"threshold": INSIGHT_BEFORE}
         assert insights.is_stale() is False
         assert _cloud_health(degraded_hass).attributes["is_degraded"] is False
+        assert_no_unexpected_errors()
+
+
+# ---------------------------------------------------------------------------
+# Identity refused by the cloud (TK-194): an answer, never an outage
+# ---------------------------------------------------------------------------
+
+REFUSALS = {
+    "captcha_failed": "captcha_failed",
+    "anonymous_disabled": "anonymous_provider_disabled",
+    "signup_4xx": "signup_400",
+    "refused_42501": "42501",
+}
+REFUSAL_WARNING = "Cloud identity refused"
+
+
+def _refusal_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and REFUSAL_WARNING in r.getMessage()
+    ]
+
+
+def _integration_warnings(
+    caplog: pytest.LogCaptureFixture, since: int = 0
+) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records[since:]
+        if r.levelno >= logging.WARNING
+        and (r.name == LOGGER_ROOT or r.name.startswith(f"{LOGGER_ROOT}."))
+    ]
+
+
+class TestIdentityRefused:
+    """A refusing server is told once, then never asked again on its own."""
+
+    @pytest.mark.parametrize("identity", list(REFUSALS))
+    async def test_refusal_stops_all_traffic_with_a_single_warning(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        freezer,
+        caplog,
+        assert_no_unexpected_errors,
+        identity,
+    ):
+        """Setup completes, one warning names the reason, then 0 calls."""
+        fake_cloud.identity = identity
+        assert await setup_entry("ok") is True
+
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.identity_state == "refused"
+        assert coordinator.identity_reason == REFUSALS[identity]
+        assert coordinator.instance_id is None
+        warnings = _refusal_warnings(caplog)
+        assert len(warnings) == 1
+        assert REFUSALS[identity] in warnings[0]
+        identity_warnings = [
+            m for m in _integration_warnings(caplog) if "identity" in m.lower()
+        ]
+        assert identity_warnings == warnings
+
+        mark = len(fake_cloud.journal)
+        logged = len(caplog.records)
+        for _ in range(5):
+            await _advance(degraded_hass, freezer, RECOVERY_PROBE_INTERVAL)
+        await _manual_light_action(
+            degraded_hass, _entry_data(degraded_hass, config_entry)["light_learning"]
+        )
+
+        assert fake_cloud.journal[mark:] == []
+        assert len(_refusal_warnings(caplog)) == 1
+        # Nothing more at WARNING from the integration: no tick, no light action
+        assert _integration_warnings(caplog, since=logged) == []
+        health = _cloud_health(degraded_hass)
+        assert health.state == "error"
+        assert health.attributes["identity"] == "refused"
+        assert health.attributes["identity_reason"] == REFUSALS[identity]
+        assert_no_unexpected_errors()
+
+    async def test_sync_now_rearms_exactly_one_attempt(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        freezer,
+        caplog,
+        assert_no_unexpected_errors,
+    ):
+        """sync_now asks once more; still refused, it goes quiet again."""
+        fake_cloud.identity = "captcha_failed"
+        assert await setup_entry("ok") is True
+        mark = len(fake_cloud.journal)
+
+        await degraded_hass.services.async_call(DOMAIN, "sync_now", {}, blocking=True)
+        await degraded_hass.async_block_till_done()
+
+        signups = [
+            c for c in fake_cloud.journal[mark:] if c["path"] == "/auth/v1/signup"
+        ]
+        assert len(signups) == 1
+        assert len(_refusal_warnings(caplog)) == 2
+
+        mark = len(fake_cloud.journal)
+        for _ in range(3):
+            await _advance(degraded_hass, freezer, RECOVERY_PROBE_INTERVAL)
+        assert fake_cloud.journal[mark:] == []
+        assert_no_unexpected_errors()
+
+    async def test_sync_now_after_the_server_is_fixed_gets_the_identity(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        assert_no_unexpected_errors,
+    ):
+        """Once the setting is fixed, sync_now registers the installation."""
+        fake_cloud.identity = "refused_42501"
+        assert await setup_entry("ok") is True
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.identity_state == "refused"
+
+        fake_cloud.identity = "ok"
+        await degraded_hass.services.async_call(DOMAIN, "sync_now", {}, blocking=True)
+        await degraded_hass.async_block_till_done()
+
+        assert coordinator.identity_state == "ok"
+        assert coordinator.instance_id == INSTANCE_ID
+        assert_no_unexpected_errors()
+
+
+class TestIdentityLifecycle:
+    """Session persistence, orphan instance and secret confidentiality."""
+
+    async def test_restart_reuses_the_session_without_a_new_signup(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        hass_storage,
+        caplog,
+        assert_no_unexpected_errors,
+    ):
+        """The session and secret are stored; a restart signs up no one."""
+        caplog.set_level(logging.DEBUG, logger=LOGGER_ROOT)
+        assert await setup_entry("ok") is True
+        assert fake_cloud.signups == 1
+        stored = hass_storage["linus_brain.instance"]["data"]
+        assert stored["instance_id"] == INSTANCE_ID
+        assert stored["recovery_secret"] == "secret-x"
+        assert stored["refresh_token"]
+
+        assert await degraded_hass.config_entries.async_unload(config_entry.entry_id)
+        await degraded_hass.async_block_till_done()
+        assert await setup_entry("ok") is True
+
+        assert fake_cloud.signups == 1
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.instance_id == INSTANCE_ID
+        assert coordinator.identity_state == "ok"
+
+        # The recovery secret and the tokens never reach a log of the
+        # integration (the test harness's mock storage logs what it writes)
+        # nor an attribute
+        secrets = ["secret-x", stored["refresh_token"], stored["access_token"]]
+        own = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == LOGGER_ROOT or r.name.startswith(f"{LOGGER_ROOT}.")
+        ]
+        assert own
+        for value in secrets:
+            assert not any(value in message for message in own), value
+        for state in degraded_hass.states.async_all():
+            assert not any(v in str(state.attributes) for v in secrets)
+        assert_no_unexpected_errors()
+
+    async def _restart(self, hass, config_entry, setup_entry, fake_cloud, identity):
+        """Set up, unload, switch the cloud's answer, set up again."""
+        assert await setup_entry("ok") is True
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+        await hass.async_block_till_done()
+        fake_cloud.identity = identity
+        return len(fake_cloud.journal)
+
+    async def test_released_instance_is_reclaimed_with_the_secret(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        hass_storage,
+        assert_no_unexpected_errors,
+    ):
+        """No longer attached, secret held: reclaim keeps the same instance."""
+        mark = await self._restart(
+            degraded_hass, config_entry, setup_entry, fake_cloud, "unknown_instance"
+        )
+        assert await setup_entry("ok") is True
+
+        paths = [c["path"] for c in fake_cloud.journal[mark:]]
+        assert paths.index("ha_instances") < paths.index("rpc/reclaim_instance")
+        assert "rpc/register_instance" not in paths
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.instance_id == INSTANCE_ID
+        stored = hass_storage["linus_brain.instance"]["data"]
+        assert stored["recovery_secret"] == "secret-reclaimed"  # rotated
+        assert_no_unexpected_errors()
+
+    async def test_deleted_instance_is_registered_again(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        hass_storage,
+        assert_no_unexpected_errors,
+    ):
+        """Row gone: reclaim refused, register creates a new instance."""
+        mark = await self._restart(
+            degraded_hass, config_entry, setup_entry, fake_cloud, "row_deleted"
+        )
+        assert await setup_entry("ok") is True
+
+        paths = [c["path"] for c in fake_cloud.journal[mark:]]
+        assert paths.index("rpc/reclaim_instance") < paths.index(
+            "rpc/register_instance"
+        )
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.instance_id == NEW_INSTANCE_ID
+        assert coordinator.identity_state == "ok"
+        stored = hass_storage["linus_brain.instance"]["data"]
+        assert stored["instance_id"] == NEW_INSTANCE_ID
+        assert stored["recovery_secret"] == "secret-new"
+        assert_no_unexpected_errors()
+
+    async def test_lost_session_signs_up_and_reclaims_the_same_instance(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        hass_storage,
+        assert_no_unexpected_errors,
+    ):
+        """Tokens lost, secret kept (backup restored): new session, same instance."""
+        mark = await self._restart(
+            degraded_hass, config_entry, setup_entry, fake_cloud, "ok"
+        )
+        stored = hass_storage["linus_brain.instance"]["data"]
+        for key in ("access_token", "refresh_token", "expires_at", "user_id"):
+            stored.pop(key, None)
+
+        assert await setup_entry("ok") is True
+
+        assert fake_cloud.signups == 2
+        paths = [c["path"] for c in fake_cloud.journal[mark:]]
+        assert "rpc/reclaim_instance" in paths
+        assert "rpc/register_instance" not in paths
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.instance_id == INSTANCE_ID
+        assert hass_storage["linus_brain.instance"]["data"]["recovery_secret"] == (
+            "secret-reclaimed"
+        )
+        assert_no_unexpected_errors()
+
+    async def test_refused_reclaim_falls_back_to_register(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        hass_storage,
+        assert_no_unexpected_errors,
+    ):
+        mark = await self._restart(
+            degraded_hass, config_entry, setup_entry, fake_cloud, "reclaim_refused"
+        )
+        stored = hass_storage["linus_brain.instance"]["data"]
+        for key in ("access_token", "refresh_token", "expires_at", "user_id"):
+            stored.pop(key, None)
+
+        assert await setup_entry("ok") is True
+
+        paths = [c["path"] for c in fake_cloud.journal[mark:]]
+        assert paths.index("rpc/reclaim_instance") < paths.index(
+            "rpc/register_instance"
+        )
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.identity_state == "ok"
+        assert coordinator.instance_id == INSTANCE_ID
+        assert_no_unexpected_errors()
+
+    async def test_detached_instance_reclaims_again_after_a_lost_answer(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        hass_storage,
+        assert_no_unexpected_errors,
+    ):
+        """Instance forgotten, reclaim 503: the next pass reclaims, never registers."""
+        await self._restart(
+            degraded_hass,
+            config_entry,
+            setup_entry,
+            fake_cloud,
+            "detached_reclaim_lost",
+        )
+        assert await setup_entry("ok") is True
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.instance_id is None
+        assert coordinator.identity_state != "refused"
+
+        mark = len(fake_cloud.journal)
+        assert await coordinator.get_or_create_instance_id() == INSTANCE_ID
+
+        paths = [c["path"] for c in fake_cloud.journal[mark:]]
+        assert "rpc/reclaim_instance" in paths
+        assert "rpc/register_instance" not in paths
+        assert coordinator.identity_state == "ok"
+        assert_no_unexpected_errors()
+
+    async def test_lost_reclaim_answer_recovers_at_the_next_pass(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        hass_storage,
+        assert_no_unexpected_errors,
+    ):
+        """A reclaim answered 503 is an outage, not a refusal; next pass reclaims."""
+        await self._restart(
+            degraded_hass, config_entry, setup_entry, fake_cloud, "reclaim_lost"
+        )
+        stored = hass_storage["linus_brain.instance"]["data"]
+        for key in ("access_token", "refresh_token", "expires_at", "user_id"):
+            stored.pop(key, None)
+
+        assert await setup_entry("ok") is True
+        coordinator = _entry_data(degraded_hass, config_entry)["coordinator"]
+        assert coordinator.identity_state != "refused"
+
+        assert await coordinator.get_or_create_instance_id() == INSTANCE_ID
+        assert coordinator.identity_state == "ok"
+        assert hass_storage["linus_brain.instance"]["data"]["recovery_secret"] == (
+            "secret-reclaimed"
+        )
         assert_no_unexpected_errors()
 
 

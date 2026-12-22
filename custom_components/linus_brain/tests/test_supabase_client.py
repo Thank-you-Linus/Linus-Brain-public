@@ -33,6 +33,14 @@ from ..utils.supabase_client import (
 
 LOGGER_UNDER_TEST = "custom_components.linus_brain"
 
+# A fresh anonymous session, valid for one hour from now.
+SESSION = {
+    "access_token": "access-token-1",
+    "refresh_token": "refresh-token-1",
+    "expires_at": datetime.now(UTC).timestamp() + 3600,
+    "user_id": "user-1",
+}
+
 # The two ways an unreachable backend shows up inside the helpers. A timeout
 # is the dominant one: it is the builtin TimeoutError and never passes through
 # aiohttp.ClientError.
@@ -101,6 +109,7 @@ def _make_client(gets=None, posts=None, patches=None) -> SupabaseClient:
     Args:
         gets: Responses returned by successive session.get() calls
         posts: Responses returned by successive session.post() calls
+            (auth/v1 POSTs included)
         patches: Responses returned by successive session.patch() calls
 
     Returns:
@@ -116,6 +125,8 @@ def _make_client(gets=None, posts=None, patches=None) -> SupabaseClient:
     session.post = MagicMock(side_effect=list(posts or []))
     session.patch = MagicMock(side_effect=list(patches or []))
     client.session = session
+    # A held, fresh anonymous session: data requests carry its token.
+    client._session = dict(SESSION)
     return client
 
 
@@ -140,7 +151,6 @@ READ_METHODS = [
     ("fetch_activity_types", ()),
     ("fetch_app_with_actions", ("automatic_lighting",)),
     ("fetch_area_insights", ("inst-123",)),
-    ("get_instance_by_ha_id", ("ha-uuid",)),
 ]
 
 
@@ -148,11 +158,12 @@ class TestHelperRouting:
     """Test that no method builds its own aiohttp call."""
 
     def test_only_helpers_touch_the_session(self):
-        """Test that self.session is used in the 3 helpers only."""
+        """Test that self.session is used by _send and _auth_request only."""
         source = Path(supabase_client_module.__file__).read_text(encoding="utf-8")
 
-        # _http_get, _http_post, _http_patch - and nothing else
-        assert source.count("self.session.") == 3
+        # _send (data, for _http_get/_post/_patch) and _auth_request (auth)
+        assert source.count("self.session.") == 0
+        assert source.count("getattr(self.session, method)") == 2
 
 
 class TestUnavailableBackend:
@@ -215,12 +226,6 @@ class TestUnavailableBackend:
 
         assert await client.push_rules_for_instance("inst-123", rules) is False
 
-    async def test_create_new_instance_returns_none_on_503(self):
-        """Test that a 503 makes create_new_instance return None."""
-        client = _make_client(posts=[_FakeResponse(503, text="unavailable")])
-
-        assert await client.create_new_instance("ha-uuid") is None
-
 
 class TestEmptyCloudAnswer:
     """Test the '200 with zero row' branch of the return contract."""
@@ -239,27 +244,11 @@ class TestEmptyCloudAnswer:
         assert result is not None
         assert result in ([], {})
 
-    async def test_get_instance_by_ha_id_unknown_instance_returns_empty_dict(self):
-        """Test that an unknown installation returns {} and not None."""
-        client = _make_client(gets=[_FakeResponse(200, payload=[])])
-
-        assert await client.get_instance_by_ha_id("ha-uuid") == {}
-
     async def test_get_rule_for_area_without_rule_returns_empty_dict(self):
         """Test that an area without rule returns {} and not None."""
         client = _make_client(gets=[_FakeResponse(200, payload=[])])
 
         assert await client.get_rule_for_area("inst-123", "salon") == {}
-
-    async def test_get_instance_by_ha_id_returns_first_row(self):
-        """Test that a known installation returns its instance row."""
-        client = _make_client(
-            gets=[_FakeResponse(200, payload=[{"instance_id": "inst-123"}])]
-        )
-
-        assert await client.get_instance_by_ha_id("ha-uuid") == {
-            "instance_id": "inst-123"
-        }
 
 
 class TestFetchAppWithActions:
@@ -339,24 +328,6 @@ class TestFetchAppWithActions:
         assert "movement" in result["activity_actions"]
 
 
-class TestTestConnection:
-    """Test the connection check used by the config flow."""
-
-    @pytest.mark.parametrize("status", [200, 401, 404])
-    async def test_reachable_backend_is_a_success(self, status, caplog):
-        """Test that 200/401/404 are successes and log no error."""
-        client = _make_client(gets=[_FakeResponse(status, payload={}, text="")])
-
-        assert await client.test_connection() is True
-        assert [r for r in caplog.records if r.levelname == "ERROR"] == []
-
-    async def test_unreachable_backend_is_a_failure(self):
-        """Test that a 503 fails the connection check."""
-        client = _make_client(gets=[_FakeResponse(503, text="down")])
-
-        assert await client.test_connection() is False
-
-
 class TestNetworkFailureIsNotAnException:
     """Test that an unreachable backend never propagates out of the client."""
 
@@ -404,22 +375,6 @@ class TestNetworkFailureIsNotAnException:
         ]
 
         assert await client.push_rules_for_instance("inst-123", rules) is False
-
-    @pytest.mark.parametrize("failure", NETWORK_FAILURES)
-    async def test_create_new_instance_returns_none_on_network_failure(self, failure):
-        """Test that create_new_instance returns None instead of raising."""
-        client = _make_client()
-        _break_network(client, failure)
-
-        assert await client.create_new_instance("ha-uuid") is None
-
-    @pytest.mark.parametrize("failure", NETWORK_FAILURES)
-    async def test_test_connection_returns_false_on_network_failure(self, failure):
-        """Test that the config flow check returns False instead of raising."""
-        client = _make_client()
-        _break_network(client, failure)
-
-        assert await client.test_connection() is False
 
 
 class TestAvailabilityState:
@@ -484,7 +439,7 @@ class TestCircuitBreaker:
 
             # Circuit open: reads and writes answer from memory only
             assert await client.fetch_rules() is None
-            assert await client.get_instance_by_ha_id("ha-uuid") is None
+            assert await client.instance_is_owned("inst-123") is None
             assert await client.send_light_action({"entity_id": "light.salon"}) is False
             assert await client.update_instance_last_seen("inst-123") is False
 
@@ -519,25 +474,6 @@ class TestCircuitBreaker:
 
             assert await client.fetch_rules() is None
             assert client.session.get.call_count == FAILURE_THRESHOLD + 1
-
-    async def test_test_connection_bypasses_the_open_circuit(self):
-        """Test that the config flow always reaches the network, and closes it."""
-        start = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
-
-        with freeze_time(start):
-            client = _make_client()
-            _break_network(client, TimeoutError)
-
-            for _ in range(FAILURE_THRESHOLD):
-                await client.fetch_rules()
-
-            # 401 = the backend answered: the check succeeds and the state
-            # goes back to available even though the circuit was open.
-            client.session.get = MagicMock(side_effect=[_FakeResponse(401, text="")])
-
-            assert await client.test_connection() is True
-            assert client.session.get.call_count == 1
-            assert client.is_available() is True
 
 
 class TestPartialPushIsNotAnUnavailability:
@@ -666,15 +602,32 @@ class TestAsyncPing:
         client.session.post.assert_not_called()
         client.session.patch.assert_not_called()
 
-    async def test_ping_never_bypasses_the_circuit(self):
-        """Test that the probe goes through _http_get without bypass_circuit."""
+    async def test_ping_goes_through_the_regular_get(self):
+        """Test that the probe goes through _http_get, like any read."""
         client = _make_client(gets=[_FakeResponse(200, payload=[])])
 
         with patch.object(client, "_http_get", wraps=client._http_get) as http_get:
             await client.async_ping()
 
         assert http_get.call_count == 1
-        assert http_get.call_args.kwargs.get("bypass_circuit", False) is False
+
+    async def test_ping_without_session_asks_the_auth_health(self):
+        """Test that a client without session probes auth/v1/health."""
+        client = _make_client(gets=[_FakeResponse(200, payload={}, text="{}")])
+        client._session = None
+
+        assert await client.async_ping() is True
+        args, kwargs = client.session.get.call_args
+        assert args[0] == "https://demo.supabase.co/auth/v1/health"
+        assert "Authorization" not in kwargs["headers"]
+
+    async def test_ping_sends_nothing_without_consent(self):
+        """Test that a client with the cloud disabled never probes."""
+        client = _make_client()
+        client.cloud_enabled = False
+
+        assert await client.async_ping() is False
+        client.session.get.assert_not_called()
 
     @pytest.mark.parametrize("failure", NETWORK_FAILURES)
     async def test_ping_reports_unavailable_on_network_failure(self, failure):

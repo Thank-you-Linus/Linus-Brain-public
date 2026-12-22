@@ -8,6 +8,7 @@ It uses Home Assistant's DataUpdateCoordinator pattern to:
 - Handle update errors gracefully
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -15,6 +16,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .const import (
+    IDENTITY_NO_CONSENT,
+    IDENTITY_OK,
+    IDENTITY_REFUSED,
+    IDENTITY_UNKNOWN,
+)
 from .utils.activity_tracker import ActivityTracker
 from .utils.app_storage import AppStorage
 from .utils.area_manager import AreaManager
@@ -23,7 +30,7 @@ from .utils.entity_resolver import EntityResolver
 from .utils.feature_flag_manager import FeatureFlagManager
 from .utils.instance_store import InstanceStore
 from .utils.light_action_buffer import LightActionBuffer
-from .utils.supabase_client import SupabaseClient
+from .utils.supabase_client import IdentityRefused, SupabaseClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,6 +40,27 @@ _LOGGER = logging.getLogger(__name__)
 # - ActivityTracker timeout handlers
 # - Manual service calls
 UPDATE_INTERVAL = None
+
+
+# Server setting named by the single warning of a refused identity
+_REFUSAL_HINTS = {
+    "captcha_failed": "disable CAPTCHA protection in the Supabase Auth settings",
+    "anonymous_provider_disabled": (
+        "enable anonymous sign-ins in the Supabase Auth settings"
+    ),
+    "signup_disabled": "enable sign-ups in the Supabase Auth settings",
+    "42501": (
+        "the installation is blocked (remove it from blocked_installations) or "
+        "attached to another identity without a valid recovery secret (see the "
+        "recovery procedure of migrations/2026-10-24_00-00_instance_identity_rls/"
+        "README.md), then call sync_now"
+    ),
+    "default": "check the Supabase Auth settings of the project",
+}
+
+
+class IdentityUnavailable(Exception):
+    """No instance identity right now (cloud unreachable, no consent...)."""
 
 
 class LinusBrainCoordinator(DataUpdateCoordinator):
@@ -49,18 +77,20 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
     def __init__(
         self,
         hass: HomeAssistant,
-        supabase_url: str,
-        supabase_key: str,
         config_entry: Any = None,
+        cloud_enabled: bool = True,
     ) -> None:
         """
         Initialize the coordinator.
 
+        The cloud destination is fixed by the integration (const.SUPABASE_URL),
+        never read from the config entry.
+
         Args:
             hass: Home Assistant instance
-            supabase_url: Supabase project URL
-            supabase_key: Supabase API key
             config_entry: Config entry for user preferences
+            cloud_enabled: False while the trust contract is not accepted:
+                nothing is sent to the cloud and no identity is requested
         """
         super().__init__(
             hass,
@@ -70,12 +100,29 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
             config_entry=config_entry,
         )
 
-        self.supabase_url = supabase_url
-        self.supabase_key = supabase_key
+        # Persisted identity and anonymous session (survive restarts, avoid a
+        # cloud round-trip)
+        self._instance_store = InstanceStore(hass)
+        self._identity_loaded: bool = False
+        self._identity_lock = asyncio.Lock()
+        self._recovery_secret: str | None = None
+        # The local instance_id was confirmed by the cloud for this identity
+        self._instance_verified: bool = False
+
+        # Identity state exposed by sensor.linus_brain_cloud_health:
+        # ok | unknown | refused | no_consent
+        self.identity_state: str = (
+            IDENTITY_UNKNOWN if cloud_enabled else IDENTITY_NO_CONSENT
+        )
+        self.identity_reason: str | None = None
 
         # Initialize managers
         self.area_manager = AreaManager(hass, config_entry=config_entry)
-        self.supabase_client = SupabaseClient(hass, supabase_url, supabase_key)
+        self.supabase_client = SupabaseClient(
+            hass,
+            cloud_enabled=cloud_enabled,
+            on_session_change=self._instance_store.async_save_session,
+        )
 
         # Initialize app storage (must be before activity_tracker)
         self.app_storage = AppStorage(hass)
@@ -105,10 +152,6 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
         # Instance management for multi-instance support
         self.instance_id: str | None = None
         self.ha_installation_id: str | None = None
-
-        # Persisted identity (survives restarts, avoids a cloud round-trip)
-        self._instance_store = InstanceStore(hass)
-        self._identity_loaded: bool = False
 
         # Learned light actions awaiting delivery to the cloud (survives restarts)
         self.light_action_buffer = LightActionBuffer(hass)
@@ -368,114 +411,197 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
         """
         return self.last_rules.get(area_id, {}).get("activity")
 
-    async def get_or_create_instance_id(self) -> str:
+    def identity_pending(self) -> bool:
         """
-        Get or create the instance ID for this HA installation.
-
-        This method ensures we have a persistent instance ID for multi-instance support.
-        It uses the HA core.uuid as the installation fingerprint.
+        Tell whether an identity pass is due (memory read, no I/O).
 
         Returns:
-            The instance ID (UUID) for this HA installation
+            True when the cloud is enabled, the identity is not refused, and
+            no instance is attached to a held anonymous session yet
+        """
+        if self.identity_state in (IDENTITY_REFUSED, IDENTITY_NO_CONSENT):
+            return False
+        client = self.supabase_client
+        return (
+            self.instance_id is None
+            or not client.has_session()
+            or client.session_needs_attach
+        )
+
+    def async_rearm_identity(self) -> None:
+        """
+        Allow one new identity attempt after a refusal (sync_now service).
+
+        No probe ever calls this: a refused identity is only retried on a
+        restart or on an explicit sync_now.
+        """
+        if self.identity_state == IDENTITY_REFUSED:
+            _LOGGER.info("Identity refusal cleared by sync_now: one new attempt")
+            self.identity_state = IDENTITY_UNKNOWN
+            self.identity_reason = None
+            self.supabase_client.cloud_enabled = True
+
+    def _mark_refused(self, reason: str) -> None:
+        """
+        Enter the refused state, warning once with the server setting to fix.
+
+        Args:
+            reason: Raw refusal code (e.g. "42501", "captcha_failed")
+        """
+        if self.identity_state != IDENTITY_REFUSED:
+            hint = _REFUSAL_HINTS.get(reason, _REFUSAL_HINTS["default"])
+            _LOGGER.warning(
+                f"Cloud identity refused ({reason}): nothing is sent to the cloud "
+                f"until a restart or the linus_brain.sync_now service; {hint}"
+            )
+        self.identity_state = IDENTITY_REFUSED
+        self.identity_reason = reason
+        # Nothing at all goes to the cloud while refused (data, probe, auth)
+        self.supabase_client.cloud_enabled = False
+
+    async def _async_load_identity(self) -> None:
+        """Load the persisted identity, session and secret once, without I/O."""
+        if self._identity_loaded:
+            return
+        self._identity_loaded = True
+
+        stored = await self._instance_store.async_load()
+        stored_ha_id = stored.get("ha_installation_id")
+
+        if not self.ha_installation_id:
+            # core.uuid unavailable: fall back to the persisted fingerprint
+            # instead of raising, so setup can still complete.
+            self.ha_installation_id = stored_ha_id
+
+        # Only adopt what belongs to THIS installation: a backup restored
+        # elsewhere must not claim another home's cloud identity. A session
+        # saved before the first register has no fingerprint yet: it is ours.
+        if stored_ha_id and stored_ha_id != self.ha_installation_id:
+            return
+
+        self.supabase_client.restore_session(stored)
+        self._recovery_secret = stored.get("recovery_secret")
+        if self.instance_id is None and stored.get("instance_id") and stored_ha_id:
+            self.instance_id = stored["instance_id"]
+            _LOGGER.info(f"Restored persisted instance: {self.instance_id}")
+
+    async def get_or_create_instance_id(self) -> str:
+        """
+        Get, register or reclaim the instance ID of this HA installation.
+
+        The installation is identified by HA core.uuid and attached to this
+        home's anonymous identity (register_instance / reclaim_instance of
+        TK-193). Order, under a lock:
+        1. session + local instance_id: the cloud is asked once whether it
+           still attaches that instance to us; [] (orphan) drops it
+        2. new session, or no local instance, + recovery secret:
+           reclaim_instance; 42501 -> register
+        3. otherwise: register_instance
+
+        Returns:
+            The instance ID (UUID) for this HA installation; while the cloud
+            is unreachable, a locally known instance_id is returned as is
 
         Raises:
-            Exception: If instance creation/lookup fails
+            IdentityRefused: The cloud refuses this installation (no retry
+                until a restart or sync_now)
+            IdentityUnavailable: No identity right now (cloud unreachable,
+                trust contract not accepted, store write failure)
         """
-        # Get HA installation ID from core.uuid
+        if self.identity_state == IDENTITY_NO_CONSENT:
+            raise IdentityUnavailable("trust contract not accepted")
+        if self.identity_state == IDENTITY_REFUSED:
+            raise IdentityRefused(self.identity_reason or "refused")
+
+        async with self._identity_lock:
+            if self.identity_state == IDENTITY_REFUSED:
+                raise IdentityRefused(self.identity_reason or "refused")
+            try:
+                return await self._async_resolve_identity()
+            except IdentityRefused as err:
+                self._mark_refused(err.reason)
+                raise
+
+    async def _async_resolve_identity(self) -> str:
+        """Run one identity pass. Must be called with the identity lock held."""
         if not self.ha_installation_id:
             self.ha_installation_id = self.hass.data.get("core.uuid")
+        await self._async_load_identity()
+        client = self.supabase_client
 
-        # Load the persisted identity before any cloud call: a known identity
-        # must never require the network to be recovered after a restart.
-        if not self._identity_loaded:
-            self._identity_loaded = True
-            stored = await self._instance_store.async_load()
-            stored_ha_id = stored.get("ha_installation_id")
+        # 1. Known instance on a held, already attached session
+        if (
+            self.instance_id is not None
+            and client.has_session()
+            and not client.session_needs_attach
+        ):
+            if not self._instance_verified:
+                owned = await client.instance_is_owned(self.instance_id)
+                if owned is False:
+                    _LOGGER.warning(
+                        f"Instance {self.instance_id} is not attached to this "
+                        "installation's identity in the cloud: reclaiming it"
+                    )
+                    self.instance_id = None
+                    await self._instance_store.async_forget_instance()
+                elif owned:
+                    self._instance_verified = True
 
-            if not self.ha_installation_id:
-                # core.uuid unavailable: fall back to the persisted fingerprint
-                # instead of raising, so setup can still complete.
-                self.ha_installation_id = stored_ha_id
+            if self.instance_id is not None:
+                if self._instance_verified:
+                    self.identity_state = IDENTITY_OK
+                await client.update_instance_last_seen(self.instance_id)
+                return self.instance_id
 
-            # Only adopt the stored instance_id when it belongs to THIS
-            # installation: a backup restored elsewhere must not claim another
-            # home's cloud identity.
-            if (
-                self.instance_id is None
-                and stored.get("instance_id")
-                and self.ha_installation_id
-                and stored_ha_id == self.ha_installation_id
-            ):
-                self.instance_id = stored["instance_id"]
-                _LOGGER.info(f"Restored persisted instance: {self.instance_id}")
-
-        # If we already have an instance ID, return it. This comes before the
-        # installation-ID check on purpose: a known identity must never be
-        # invalidated by a missing core.uuid.
-        if self.instance_id is not None:
-            # Update last_seen timestamp
-            try:
-                await self.supabase_client.update_instance_last_seen(self.instance_id)  # type: ignore
-            except Exception as err:
-                _LOGGER.warning(f"Failed to update instance last_seen: {err}")
-            return self.instance_id
-
-        # No identity yet: a lookup or a creation needs the fingerprint.
         if not self.ha_installation_id:
-            raise Exception("Unable to get HA installation ID from core.uuid")
+            raise IdentityUnavailable("Unable to get HA installation ID from core.uuid")
 
-        try:
-            _LOGGER.info(
-                f"Looking up instance for HA installation: {self.ha_installation_id}"
-            )
+        # A session is needed for anything else
+        if not client.has_session() and not await client.async_signup():
+            if self.instance_id is not None:
+                # A known identity never requires the network to be used.
+                return self.instance_id
+            raise IdentityUnavailable("Supabase authentication unavailable")
 
-            # Try to find existing instance
-            instance_data = await self.supabase_client.get_instance_by_ha_id(
-                self.ha_installation_id
-            )
-
-            # None means Supabase is unavailable - creating a new instance here
-            # would duplicate the cloud instance of an already-registered
-            # installation. Only {} ("no instance yet") may create one.
-            if instance_data is None:
-                raise Exception("Supabase unavailable - cannot look up instance")
-
-            if instance_data:
-                self.instance_id = instance_data["instance_id"]
-                _LOGGER.info(f"Found existing instance: {self.instance_id}")
-
-                if self.instance_id:
-                    await self._instance_store.async_save(
-                        self.instance_id, self.ha_installation_id
-                    )
-                    await self.supabase_client.update_instance_last_seen(
-                        self.instance_id
-                    )
-            else:
-                _LOGGER.info("No existing instance found, creating new one")
-
-                # Create new instance
-                instance_data = await self.supabase_client.create_new_instance(
-                    self.ha_installation_id,
-                    f"Home Assistant ({self.ha_installation_id[:8]})",
+        # 2. New session, or no local instance (released, attached elsewhere,
+        #    or forgotten by an earlier pass whose reclaim got no answer), +
+        #    secret: reclaim keeps the same instance_id (a deleted row falls to
+        #    register). Without a secret (first install) register directly.
+        data: dict[str, Any] | None = None
+        if (
+            client.session_needs_attach or self.instance_id is None
+        ) and self._recovery_secret:
+            try:
+                data = await client.reclaim_instance(
+                    self.ha_installation_id, self._recovery_secret
                 )
+            except IdentityRefused:
+                _LOGGER.info("Recovery secret refused, registering this installation")
+            else:
+                if data is None:
+                    raise IdentityUnavailable("Supabase unavailable during reclaim")
 
-                if instance_data:
-                    self.instance_id = instance_data["instance_id"]
-                    _LOGGER.info(f"Created new instance: {self.instance_id}")
+        # 3. Register (rotates the secret when we already own the instance)
+        if data is None:
+            data = await client.register_instance(
+                self.ha_installation_id,
+                f"Home Assistant ({self.ha_installation_id[:8]})",
+            )
+            if data is None:
+                raise IdentityUnavailable("Supabase unavailable during register")
 
-                    if self.instance_id:
-                        await self._instance_store.async_save(
-                            self.instance_id, self.ha_installation_id
-                        )
-                else:
-                    raise Exception("Failed to create new instance")
+        # Secret and instance_id in one write, before any other request:
+        # nothing goes up with a secret that is not kept.
+        if not await self._instance_store.async_save(
+            data["instance_id"], self.ha_installation_id, data["recovery_secret"]
+        ):
+            raise IdentityUnavailable("Instance identity could not be saved locally")
 
-            if not self.instance_id:
-                raise Exception("Instance ID not set after creation/lookup")
-
-            return self.instance_id
-
-        except Exception as err:
-            _LOGGER.error(f"Error getting/creating instance ID: {err}")
-            raise
+        self._recovery_secret = data["recovery_secret"]
+        client.session_needs_attach = False
+        self.instance_id = data["instance_id"]
+        self._instance_verified = True
+        self.identity_state = IDENTITY_OK
+        self.identity_reason = None
+        _LOGGER.info(f"Cloud identity ready: instance {self.instance_id}")
+        return self.instance_id

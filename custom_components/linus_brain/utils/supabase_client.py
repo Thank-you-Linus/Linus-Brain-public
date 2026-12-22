@@ -4,16 +4,27 @@ Supabase Client for Linus Brain
 This module handles all HTTP communication with Supabase.
 
 Key responsibilities:
+- Own the anonymous session of this home (signup, refresh, persistence)
+- Register or reclaim the cloud instance of this installation
 - Send light action data to Supabase tables
-- Fetch automation rules from Supabase
-- Handle authentication and error responses
+- Fetch automation rules, apps, activities and insights from Supabase
 - Use async HTTP client (aiohttp) for non-blocking I/O
 
-Return contract (applies to every public method, no exception):
+Destination and key (TK-194): the project URL and its publishable key are
+constants of the integration (const.SUPABASE_URL / SUPABASE_PUBLIC_KEY),
+never typed by the user. The publishable key is public and only opens
+auth/v1/signup; every data request carries the access token of this home's
+anonymous identity (`Authorization: Bearer <access_token>`), never the
+public key as a Bearer.
+
+Return contract (applies to every public data method, no exception):
 - Read methods return None when the backend is unavailable, i.e. on any
   status other than 200 or on an unusable response. Never [] and never {}.
 - Write methods return False when the backend is unavailable.
 - [] and {} are reserved for "the cloud answered 200 with zero rows".
+- Without an anonymous session (none yet, lost), or with the cloud disabled
+  (trust contract not accepted, identity refused), reads return None and
+  writes return False, without any I/O.
 
 Callers rely on this distinction to decide whether to drop or keep their
 local cache: an empty answer is authoritative, an unavailable backend is
@@ -21,11 +32,10 @@ not. A caller must therefore test `is None` BEFORE testing falsiness,
 since {} and [] are falsy too.
 
 Availability contract (this client is the SOLE owner of "Supabase is down"):
-- No public method ever raises on a network failure. The three _http_*
-  helpers convert every unreachable backend into the sentinel status
-  STATUS_UNAVAILABLE (0), which is neither a 2xx nor one of the statuses
-  test_connection accepts, so every caller falls through to its own
-  "unavailable" branch: None for a read, False for a write.
+- No public method ever raises on a network failure. The HTTP helpers
+  convert every unreachable backend into the sentinel status
+  STATUS_UNAVAILABLE (0), which is never a 2xx, so every caller falls
+  through to its own "unavailable" branch: None for a read, False for a write.
 - is_available() reports the last known state. It flips to False on any
   unavailability and back to True as soon as one exchange succeeds.
 - Circuit breaker: after FAILURE_THRESHOLD consecutive failures the circuit
@@ -34,12 +44,24 @@ Availability contract (this client is the SOLE owner of "Supabase is down"):
   from costing one 10 s timeout each. The window always expires, so the
   circuit can never stay open forever: the first call after expiry is the
   probe that closes it on success, or opens a new window on failure.
+- On /auth/v1/*, a timeout, a 5xx or a 429 (rate limit) is an unavailability
+  (the circuit keeps the signup from being hammered); any other 4xx means the
+  server answered.
+
+Unreachable is not refused: a refusal (PostgREST 42501 on the identity RPCs,
+blocked installation, or an anonymous signup rejected by the Auth
+configuration: CAPTCHA required, anonymous sign-ins disabled) raises
+IdentityRefused with the raw reason, so the caller stops retrying instead of
+looping on a server that answers.
+
 - One client is built per config entry, so this state (and its circuit) is
   per config entry, never shared between them.
 """
 
+import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -48,16 +70,17 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
+from ..const import SUPABASE_PUBLIC_KEY, SUPABASE_URL
+
 _LOGGER = logging.getLogger(__name__)
 
 RULES_TABLE = "area_automation_rules"
 INSTANCES_TABLE = "ha_instances"
 LIGHT_ACTIONS_TABLE = "light_actions"
 
-# Status returned by the HTTP helpers when the backend could not be reached.
-# Never a 2xx, and never one of the (200, 401, 404) statuses test_connection
-# treats as a success, so every caller's status check falls through to its
-# "Supabase unavailable" branch.
+# Status returned by the HTTP helpers when the backend could not be reached
+# (or no request could be sent). Never a 2xx, so every caller's status check
+# falls through to its "Supabase unavailable" branch.
 STATUS_UNAVAILABLE = 0
 
 # Circuit breaker tuning. Three consecutive failures cost at most ~30 s of
@@ -66,6 +89,137 @@ STATUS_UNAVAILABLE = 0
 FAILURE_THRESHOLD = 3
 CIRCUIT_COOLDOWN_SECONDS = 60
 
+# The access token is refreshed when it expires in less than this.
+REFRESH_MARGIN_SECONDS = 60
+
+# PostgREST error code of a refused identity (unknown installation, wrong
+# secret, blocked installation, one instance per identity): TK-193 contract.
+PERMISSION_DENIED = "42501"
+
+# Supabase Auth error codes meaning "the Auth configuration refuses the
+# anonymous signup". Read from the body's error_code; see SIGNUP_REFUSAL_TEXTS
+# for the fallback on the message text.
+SIGNUP_REFUSAL_CODES = (
+    "captcha_failed",
+    "signup_disabled",
+    "anonymous_provider_disabled",
+)
+SIGNUP_REFUSAL_TEXTS = (
+    ("captcha", "captcha_failed"),
+    ("anonymous sign-ins are disabled", "anonymous_provider_disabled"),
+)
+
+# Supabase Auth error codes meaning "this refresh token will never work
+# again": the session is dropped and a new signup + reclaim follows.
+SESSION_LOST_CODES = (
+    "refresh_token_not_found",
+    "refresh_token_already_used",
+    "session_not_found",
+)
+
+# Outcomes of a session refresh
+REFRESH_OK = "ok"
+REFRESH_UNAVAILABLE = "unavailable"
+REFRESH_LOST = "lost"
+
+
+class IdentityRefused(Exception):
+    """The cloud refused this installation's identity: not an outage."""
+
+    def __init__(self, reason: str) -> None:
+        """
+        Initialize the refusal.
+
+        Args:
+            reason: Raw refusal code (e.g. "42501", "captcha_failed")
+        """
+        super().__init__(f"identity refused ({reason})")
+        self.reason = reason
+
+
+def _parse_body(text: str) -> Any:
+    """Decode a JSON error body, falling back to the raw text."""
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return text
+
+
+def _is_permission_denied(body: Any) -> bool:
+    """Tell whether a PostgREST error body carries the 42501 code."""
+    return isinstance(body, dict) and str(body.get("code")) == PERMISSION_DENIED
+
+
+def classify_signup_refusal(status: int, body: Any) -> str:
+    """
+    Name the reason of a 4xx answer to the anonymous signup.
+
+    Supabase documents the error codes but neither their HTTP status nor the
+    exact body: classify by error_code first, then by the message text, and
+    name anything else after its status.
+
+    Args:
+        status: HTTP status of the answer (a 4xx other than 429)
+        body: Decoded JSON body, or the raw text
+
+    Returns:
+        A code of SIGNUP_REFUSAL_CODES, or "signup_<status>"
+    """
+    message = ""
+    if isinstance(body, dict):
+        code = body.get("error_code")
+        if isinstance(code, str) and code in SIGNUP_REFUSAL_CODES:
+            return code
+        message = str(
+            body.get("msg")
+            or body.get("message")
+            or body.get("error_description")
+            or ""
+        )
+    elif isinstance(body, str):
+        message = body
+
+    lowered = message.lower()
+    for needle, code in SIGNUP_REFUSAL_TEXTS:
+        if needle in lowered:
+            return code
+    return f"signup_{status}"
+
+
+def _session_from_auth_answer(data: Any) -> dict[str, Any] | None:
+    """
+    Extract the session fields from a signup / refresh answer.
+
+    Args:
+        data: Decoded JSON answer of auth/v1/signup or auth/v1/token
+
+    Returns:
+        Dictionary with access_token, refresh_token, expires_at (unix
+        seconds) and user_id, or None if the answer is unusable
+    """
+    if not isinstance(data, dict):
+        return None
+    access_token = data.get("access_token")
+    refresh_token = data.get("refresh_token")
+    if not access_token or not refresh_token:
+        return None
+
+    expires_at = data.get("expires_at")
+    if not isinstance(expires_at, (int, float)):
+        expires_in = data.get("expires_in")
+        if not isinstance(expires_in, (int, float)):
+            expires_in = 3600
+        expires_at = dt_util.utcnow().timestamp() + expires_in
+
+    user = data.get("user")
+    user_id = user.get("id") if isinstance(user, dict) else None
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at": float(expires_at),
+        "user_id": user_id,
+    }
+
 
 class SupabaseClient:
     """
@@ -73,7 +227,7 @@ class SupabaseClient:
 
     This client:
     - Uses aiohttp for async HTTP requests
-    - Handles authentication with Supabase API keys
+    - Holds this home's anonymous session and refreshes it
     - Sends light action data to Supabase tables
     - Fetches automation rules generated by AI
     """
@@ -81,37 +235,50 @@ class SupabaseClient:
     def __init__(
         self,
         hass: HomeAssistant,
-        supabase_url: str,
-        supabase_key: str,
+        supabase_url: str = SUPABASE_URL,
+        public_key: str = SUPABASE_PUBLIC_KEY,
+        *,
+        cloud_enabled: bool = True,
+        on_session_change: (
+            Callable[[dict[str, Any] | None], Awaitable[bool]] | None
+        ) = None,
     ) -> None:
         """
         Initialize the Supabase client.
 
         Args:
             hass: Home Assistant instance
-            supabase_url: Supabase project URL (e.g., https://xxx.supabase.co)
-            supabase_key: Supabase public anon key (service_role stays with the
-                database maintainer)
+            supabase_url: Supabase project URL (defaults to const.SUPABASE_URL)
+            public_key: Publishable (public) key of the project, only used as
+                the `apikey` header (defaults to const.SUPABASE_PUBLIC_KEY)
+            cloud_enabled: False while the trust contract is not accepted
+                or the identity is refused: every helper then returns STATUS_UNAVAILABLE without any I/O
+            on_session_change: Coroutine persisting the session (or its
+                removal, with None); returns True when persisted
         """
         self.hass = hass
         self.supabase_url = supabase_url.rstrip("/")
-        self.supabase_key = supabase_key
+        self.public_key = public_key
+        self.cloud_enabled = cloud_enabled
         self.session = async_get_clientsession(hass)
 
-        # Base URL for REST API
+        # Base URLs
         self.rest_url = f"{self.supabase_url}/rest/v1"
+        self.auth_url = f"{self.supabase_url}/auth/v1"
 
-        # Common headers for all requests
-        self.headers = {
-            "apikey": self.supabase_key,
-            "Authorization": f"Bearer {self.supabase_key}",
-            "Content-Type": "application/json",
-            "Prefer": "return=minimal",
-        }
+        # Anonymous session of this home (access_token, refresh_token,
+        # expires_at, user_id). Never logged.
+        self._session: dict[str, Any] | None = None
+        self._refresh_lock = asyncio.Lock()
+        self._on_session_change = on_session_change
+        # True from a new signup until the identity is attached to it by a
+        # successful register / reclaim: tells the identity pass to try a
+        # reclaim with the stored recovery secret first.
+        self.session_needs_attach = False
 
         # Availability state: owned exclusively by this client, mutated only
         # by _note_success() / _note_failure(), themselves called only from
-        # the three HTTP helpers.
+        # the HTTP helpers.
         self._available = True
         self._consecutive_failures = 0
         self._circuit_open_until: datetime | None = None
@@ -181,9 +348,367 @@ class SupabaseClient:
             and dt_util.utcnow() < self._circuit_open_until
         )
 
+    def _skip_reason(self, operation: str) -> str | None:
+        """
+        Tell why a request must not be sent at all, logging it.
+
+        Args:
+            operation: Description of operation for logging
+
+        Returns:
+            The reason ("cloud disabled", "circuit open"), or None to send
+        """
+        if not self.cloud_enabled:
+            _LOGGER.debug(
+                f"Skipping {operation}: cloud disabled (no consent or refused identity)"
+            )
+            return "cloud disabled"
+        if self._circuit_is_open():
+            _LOGGER.warning(
+                f"Skipping {operation}: Supabase circuit open until "
+                f"{self._circuit_open_until}"
+            )
+            return "circuit open"
+        return None
+
+    # ========================================================================
+    # Anonymous session
+    # ========================================================================
+
+    def has_session(self) -> bool:
+        """Tell whether an anonymous session is held (memory read, no I/O)."""
+        return self._session is not None
+
+    @property
+    def user_id(self) -> str | None:
+        """Return the auth.users id of the anonymous identity, if any."""
+        return (self._session or {}).get("user_id")
+
+    def restore_session(self, stored: dict[str, Any]) -> None:
+        """
+        Adopt a session read from the local store (no I/O, no persistence).
+
+        Args:
+            stored: Record of InstanceStore.async_load()
+        """
+        session = _session_from_auth_answer(
+            {
+                "access_token": stored.get("access_token"),
+                "refresh_token": stored.get("refresh_token"),
+                "expires_at": stored.get("expires_at"),
+                "user": {"id": stored.get("user_id")},
+            }
+        )
+        if session is not None:
+            self._session = session
+
+    async def _persist_session(self) -> bool:
+        """Persist the current session (or its removal) through the callback."""
+        if self._on_session_change is None:
+            return True
+        try:
+            return bool(await self._on_session_change(self._session))
+        except Exception as err:  # pragma: no cover - the store never raises
+            _LOGGER.warning(f"Failed to persist the anonymous session: {err}")
+            return False
+
+    def _auth_headers(self) -> dict[str, str]:
+        """Headers of an /auth/v1 request: the public key only."""
+        return {"apikey": self.public_key, "Content-Type": "application/json"}
+
+    def _data_headers(self, access_token: str) -> dict[str, str]:
+        """Headers of a data request: public key + this home's access token."""
+        return {
+            "apikey": self.public_key,
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        }
+
+    async def _auth_request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: int = 10,
+        operation: str = "auth request",
+    ) -> tuple[int, Any]:
+        """
+        Execute an /auth/v1 request, converting unavailability into a status.
+
+        A timeout, a 5xx or a 429 is an unavailability (circuit counted); any
+        other answer means the server was reached.
+
+        Args:
+            method: "get" or "post"
+            path: Path under /auth/v1 (e.g. "/signup")
+            payload: JSON body (POST only)
+            params: Query parameters
+            timeout: Request timeout in seconds
+            operation: Description of operation for logging
+
+        Returns:
+            Tuple of (status_code, decoded body or text); status_code is
+            STATUS_UNAVAILABLE when nothing could be exchanged; never raises
+        """
+        if self._skip_reason(operation) is not None:
+            return (STATUS_UNAVAILABLE, None)
+
+        kwargs: dict[str, Any] = {
+            "params": params,
+            "headers": self._auth_headers(),
+            "timeout": aiohttp.ClientTimeout(total=timeout),
+        }
+        if method == "post":
+            kwargs["json"] = payload if payload is not None else {}
+
+        try:
+            async with getattr(self.session, method)(
+                f"{self.auth_url}{path}", **kwargs
+            ) as response:
+                status = response.status
+                text = await response.text()
+        except (TimeoutError, aiohttp.ClientError, OSError) as err:
+            _LOGGER.warning(f"Supabase auth unreachable during {operation}: {err}")
+            self._note_failure()
+            return (STATUS_UNAVAILABLE, None)
+        except Exception as err:
+            _LOGGER.error(f"Unexpected error during {operation}: {err}")
+            return (STATUS_UNAVAILABLE, None)
+
+        body = _parse_body(text)
+        if status >= 500 or status == 429:
+            _LOGGER.warning(f"Supabase auth unavailable during {operation}: {status}")
+            self._note_failure()
+        else:
+            self._note_success()
+        return (status, body)
+
+    async def async_signup(self) -> bool:
+        """
+        Open a new anonymous session for this home (auth/v1/signup, body {}).
+
+        The session is persisted right away, before any other request.
+
+        Returns:
+            True when a session is held and persisted, False when the
+            authentication is unreachable or the session could not be saved
+
+        Raises:
+            IdentityRefused: The Auth configuration refuses the anonymous
+                signup (CAPTCHA required, anonymous sign-ins disabled...)
+        """
+        status, body = await self._auth_request(
+            "post", "/signup", payload={}, operation="anonymous signup"
+        )
+
+        if status == STATUS_UNAVAILABLE or status >= 500 or status == 429:
+            return False
+
+        if status in (200, 201):
+            session = _session_from_auth_answer(body)
+            if session is None:
+                _LOGGER.warning("Anonymous signup answered without a usable session")
+                return False
+            self._session = session
+            self.session_needs_attach = True
+            _LOGGER.info("Opened a new anonymous session for this installation")
+            if not await self._persist_session():
+                _LOGGER.warning("Anonymous session could not be saved locally")
+                return False
+            return True
+
+        raise IdentityRefused(classify_signup_refusal(status, body))
+
+    async def _async_refresh_locked(self) -> str:
+        """
+        Refresh the session. Must be called with the refresh lock held.
+
+        Returns:
+            REFRESH_OK, REFRESH_UNAVAILABLE (session kept, try later) or
+            REFRESH_LOST (session dropped: a new signup must follow)
+        """
+        if self._session is None:
+            return REFRESH_LOST
+
+        status, body = await self._auth_request(
+            "post",
+            "/token",
+            payload={"refresh_token": self._session["refresh_token"]},
+            params={"grant_type": "refresh_token"},
+            operation="session refresh",
+        )
+
+        if status == STATUS_UNAVAILABLE or status >= 500 or status == 429:
+            return REFRESH_UNAVAILABLE
+
+        if status == 200:
+            session = _session_from_auth_answer(body)
+            if session is not None:
+                self._session = session
+                if not await self._persist_session():
+                    _LOGGER.warning("Refreshed session could not be saved locally")
+                return REFRESH_OK
+
+        # Any other answer: this refresh token will never work again.
+        code = body.get("error_code") if isinstance(body, dict) else None
+        reason = code if code in SESSION_LOST_CODES else f"token_{status}"
+        _LOGGER.warning(
+            f"Anonymous session lost ({reason}): a new session will be opened"
+        )
+        self._session = None
+        await self._persist_session()
+        return REFRESH_LOST
+
+    async def async_refresh_session(self, failed_token: str | None = None) -> str:
+        """
+        Refresh the session now (after a 401), once per rejected token.
+
+        Args:
+            failed_token: Access token the server rejected. When the session
+                already holds another token, a concurrent call refreshed it.
+
+        Returns:
+            REFRESH_OK, REFRESH_UNAVAILABLE or REFRESH_LOST
+        """
+        async with self._refresh_lock:
+            if self._session is None:
+                return REFRESH_LOST
+            if failed_token and self._session["access_token"] != failed_token:
+                return REFRESH_OK
+            return await self._async_refresh_locked()
+
+    async def _async_access_token(self) -> str | None:
+        """
+        Return a usable access token, refreshing it near its expiry.
+
+        Returns:
+            The access token, or None when no session is held (none yet,
+            lost) or an expired token could not be refreshed
+        """
+        if self._session is None:
+            return None
+
+        now = dt_util.utcnow().timestamp()
+        if self._session["expires_at"] - now < REFRESH_MARGIN_SECONDS:
+            async with self._refresh_lock:
+                if (
+                    self._session is not None
+                    and self._session["expires_at"] - now < REFRESH_MARGIN_SECONDS
+                ):
+                    await self._async_refresh_locked()
+
+        if self._session is None:
+            return None
+        if self._session["expires_at"] <= now:
+            # Expired and not refreshed (auth unreachable): nothing to send.
+            return None
+        return self._session["access_token"]
+
     # ========================================================================
     # HTTP Helper Methods (reduce duplication)
     # ========================================================================
+
+    async def _send(
+        self,
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: int = 10,
+        operation: str = "request",
+        log_errors: bool = True,
+    ) -> tuple[int, Any]:
+        """
+        Execute an authenticated data request (GET, POST or PATCH).
+
+        A 401 triggers one session refresh and a single new attempt; a 401
+        carrying 42501 is a refusal, returned as is.
+
+        Args:
+            method: "get", "post" or "patch"
+            url: Full URL to request
+            payload: JSON body (POST / PATCH)
+            params: Query parameters
+            timeout: Request timeout in seconds
+            operation: Description of operation for logging
+            log_errors: Log non-2xx responses
+
+        Returns:
+            Tuple of (status_code, response_data); response_data is parsed
+            JSON (or {} for a body-less success) on success, the error text
+            otherwise; status_code is STATUS_UNAVAILABLE when the backend
+            could not be reached, the circuit is open, the cloud is disabled
+            or no session is held; never raises
+        """
+        if self._skip_reason(operation) is not None:
+            return (STATUS_UNAVAILABLE, "request skipped")
+
+        ok_statuses = {"get": (200,), "post": (200, 201, 204), "patch": (200, 204)}[
+            method
+        ]
+
+        for attempt in (1, 2):
+            token = await self._async_access_token()
+            if token is None:
+                _LOGGER.debug(f"Skipping {operation}: no anonymous session")
+                return (STATUS_UNAVAILABLE, "no session")
+
+            kwargs: dict[str, Any] = {
+                "params": params,
+                "headers": self._data_headers(token),
+                "timeout": aiohttp.ClientTimeout(total=timeout),
+            }
+            if method != "get":
+                kwargs["json"] = payload
+
+            try:
+                async with getattr(self.session, method)(url, **kwargs) as response:
+                    status = response.status
+                    if status in ok_statuses:
+                        self._note_success()
+                        if status == 204:
+                            return (status, {})
+                        if method == "post":
+                            # Prefer: return=minimal lets PostgREST answer a
+                            # 200/201 without any body: that is a success,
+                            # not something to decode.
+                            body = await response.read()
+                            if not body:
+                                return (status, {})
+                            return (status, json.loads(body))
+                        return (status, await response.json())
+                    text = await response.text()
+
+            except (TimeoutError, aiohttp.ClientError, OSError) as err:
+                # asyncio.TimeoutError IS the builtin TimeoutError since 3.11
+                # and never goes through aiohttp.ClientError, while a timeout
+                # is the dominant failure mode of an unreachable backend.
+                _LOGGER.warning(f"Supabase unreachable during {operation}: {err}")
+                self._note_failure()
+                return (STATUS_UNAVAILABLE, str(err))
+            except Exception as err:
+                # Client-side bug (undecodable body, bad payload): not an
+                # unavailability, so it must not open the circuit nor flip
+                # is_available() - the backend did answer.
+                _LOGGER.error(f"Unexpected error during {operation}: {err}")
+                return (STATUS_UNAVAILABLE, str(err))
+
+            if (
+                status == 401
+                and attempt == 1
+                and not _is_permission_denied(_parse_body(text))
+                and await self.async_refresh_session(token) == REFRESH_OK
+            ):
+                continue
+
+            if log_errors:
+                _LOGGER.warning(f"Failed {operation} (status {status}): {text}")
+            self._note_http_status(status)
+            return (status, text)
+
+        return (STATUS_UNAVAILABLE, "unreachable")  # pragma: no cover
 
     async def _http_get(
         self,
@@ -192,69 +717,21 @@ class SupabaseClient:
         timeout: int = 10,
         operation: str = "request",
         log_errors: bool = True,
-        bypass_circuit: bool = False,
     ) -> tuple[int, Any]:
         """
-        Execute HTTP GET request, converting unavailability into a status.
-
-        Args:
-            url: Full URL to request
-            params: Query parameters
-            timeout: Request timeout in seconds
-            operation: Description of operation for logging
-            log_errors: Log non-200 responses. Set to False when a non-200
-                status is a nominal outcome for the caller
-                (e.g. test_connection treats 401/404 as success).
-            bypass_circuit: Issue the request even while the circuit is open.
-                Reserved for explicit user actions (config flow), which must
-                always be allowed to reach the network.
+        Execute an authenticated HTTP GET request (see _send).
 
         Returns:
             Tuple of (status_code, response_data)
-            - response_data is parsed JSON on success
-            - response_data is error text on a non-2xx answer
-            - status_code is STATUS_UNAVAILABLE when the backend could not be
-              reached or the circuit is open; never raises
         """
-        if not bypass_circuit and self._circuit_is_open():
-            _LOGGER.warning(
-                f"Skipping {operation}: Supabase circuit open until "
-                f"{self._circuit_open_until}"
-            )
-            return (STATUS_UNAVAILABLE, "circuit open")
-
-        try:
-            async with self.session.get(
-                url,
-                params=params,
-                headers=self.headers,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as response:
-                status = response.status
-                if status == 200:
-                    self._note_success()
-                    data = await response.json()
-                    return (status, data)
-                else:
-                    text = await response.text()
-                    if log_errors:
-                        _LOGGER.warning(f"Failed {operation} (status {status}): {text}")
-                    self._note_http_status(status)
-                    return (status, text)
-
-        except (TimeoutError, aiohttp.ClientError, OSError) as err:
-            # asyncio.TimeoutError IS the builtin TimeoutError since 3.11 and
-            # never goes through aiohttp.ClientError, while a timeout is the
-            # dominant failure mode of an unreachable backend.
-            _LOGGER.warning(f"Supabase unreachable during {operation}: {err}")
-            self._note_failure()
-            return (STATUS_UNAVAILABLE, str(err))
-        except Exception as err:
-            # Client-side bug (undecodable body, bad payload): not an
-            # unavailability, so it must not open the circuit nor flip
-            # is_available() - the backend did answer.
-            _LOGGER.error(f"Unexpected error during {operation}: {err}")
-            return (STATUS_UNAVAILABLE, str(err))
+        return await self._send(
+            "get",
+            url,
+            params=params,
+            timeout=timeout,
+            operation=operation,
+            log_errors=log_errors,
+        )
 
     async def _http_post(
         self,
@@ -263,69 +740,23 @@ class SupabaseClient:
         params: dict[str, Any] | None = None,
         timeout: int = 10,
         operation: str = "request",
+        log_errors: bool = True,
     ) -> tuple[int, Any]:
         """
-        Execute HTTP POST request, converting unavailability into a status.
-
-        Args:
-            url: Full URL to request
-            payload: JSON body to send
-            params: Query parameters
-            timeout: Request timeout in seconds
-            operation: Description of operation for logging
+        Execute an authenticated HTTP POST request (see _send).
 
         Returns:
-            Tuple of (status_code, response_data), status_code being
-            STATUS_UNAVAILABLE when the backend could not be reached or the
-            circuit is open; never raises
+            Tuple of (status_code, response_data)
         """
-        if self._circuit_is_open():
-            _LOGGER.warning(
-                f"Skipping {operation}: Supabase circuit open until "
-                f"{self._circuit_open_until}"
-            )
-            return (STATUS_UNAVAILABLE, "circuit open")
-
-        try:
-            async with self.session.post(
-                url,
-                json=payload,
-                params=params,
-                headers=self.headers,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as response:
-                status = response.status
-                if status in (200, 201, 204):
-                    self._note_success()
-                    # For 204 No Content, return empty dict
-                    if status == 204:
-                        return (status, {})
-                    # Prefer: return=minimal lets PostgREST answer a 200/201
-                    # without any body: that is a success, not something to
-                    # decode (response.json() would raise on it).
-                    body = await response.read()
-                    if not body:
-                        return (status, {})
-                    return (status, json.loads(body))
-                else:
-                    text = await response.text()
-                    _LOGGER.warning(f"Failed {operation} (status {status}): {text}")
-                    self._note_http_status(status)
-                    return (status, text)
-
-        except (TimeoutError, aiohttp.ClientError, OSError) as err:
-            # asyncio.TimeoutError IS the builtin TimeoutError since 3.11 and
-            # never goes through aiohttp.ClientError, while a timeout is the
-            # dominant failure mode of an unreachable backend.
-            _LOGGER.warning(f"Supabase unreachable during {operation}: {err}")
-            self._note_failure()
-            return (STATUS_UNAVAILABLE, str(err))
-        except Exception as err:
-            # Client-side bug (undecodable body, bad payload): not an
-            # unavailability, so it must not open the circuit nor flip
-            # is_available() - the backend did answer.
-            _LOGGER.error(f"Unexpected error during {operation}: {err}")
-            return (STATUS_UNAVAILABLE, str(err))
+        return await self._send(
+            "post",
+            url,
+            payload=payload,
+            params=params,
+            timeout=timeout,
+            operation=operation,
+            log_errors=log_errors,
+        )
 
     async def _http_patch(
         self,
@@ -336,61 +767,144 @@ class SupabaseClient:
         operation: str = "request",
     ) -> tuple[int, Any]:
         """
-        Execute HTTP PATCH request, converting unavailability into a status.
-
-        Args:
-            url: Full URL to request
-            payload: JSON body to send
-            params: Query parameters
-            timeout: Request timeout in seconds
-            operation: Description of operation for logging
+        Execute an authenticated HTTP PATCH request (see _send).
 
         Returns:
-            Tuple of (status_code, response_data), status_code being
-            STATUS_UNAVAILABLE when the backend could not be reached or the
-            circuit is open; never raises
+            Tuple of (status_code, response_data)
         """
-        if self._circuit_is_open():
-            _LOGGER.warning(
-                f"Skipping {operation}: Supabase circuit open until "
-                f"{self._circuit_open_until}"
-            )
-            return (STATUS_UNAVAILABLE, "circuit open")
+        return await self._send(
+            "patch",
+            url,
+            payload=payload,
+            params=params,
+            timeout=timeout,
+            operation=operation,
+        )
 
-        try:
-            async with self.session.patch(
-                url,
-                json=payload,
-                params=params,
-                headers=self.headers,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as response:
-                status = response.status
-                if status in (200, 204):
-                    self._note_success()
-                    if status == 204:
-                        return (status, {})
-                    data = await response.json()
-                    return (status, data)
-                else:
-                    text = await response.text()
-                    _LOGGER.warning(f"Failed {operation} (status {status}): {text}")
-                    self._note_http_status(status)
-                    return (status, text)
+    # ========================================================================
+    # Identity (TK-193 contract)
+    # ========================================================================
 
-        except (TimeoutError, aiohttp.ClientError, OSError) as err:
-            # asyncio.TimeoutError IS the builtin TimeoutError since 3.11 and
-            # never goes through aiohttp.ClientError, while a timeout is the
-            # dominant failure mode of an unreachable backend.
-            _LOGGER.warning(f"Supabase unreachable during {operation}: {err}")
-            self._note_failure()
-            return (STATUS_UNAVAILABLE, str(err))
-        except Exception as err:
-            # Client-side bug (undecodable body, bad payload): not an
-            # unavailability, so it must not open the circuit nor flip
-            # is_available() - the backend did answer.
-            _LOGGER.error(f"Unexpected error during {operation}: {err}")
-            return (STATUS_UNAVAILABLE, str(err))
+    async def _identity_rpc(
+        self, url: str, payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """
+        Call register_instance / reclaim_instance.
+
+        Args:
+            url: Full RPC URL, written literally by the caller (the schema
+                tests read the client's REST paths from the source)
+            payload: Arguments (never logged: reclaim carries the secret)
+
+        Returns:
+            {"instance_id", "recovery_secret"} on success, None when the
+            backend is unavailable or the session was lost on the way
+
+        Raises:
+            IdentityRefused: 42501 (unknown, blocked, wrong secret, one
+                instance per identity), or any other 4xx but 401 and 429 (a
+                session problem, a rate limit: unavailable, retried later)
+        """
+        rpc = url.rsplit("/", 1)[-1]
+        status, data = await self._http_post(
+            url,
+            payload,
+            operation=rpc,
+            log_errors=False,
+        )
+
+        if status in (200, 201):
+            if (
+                isinstance(data, dict)
+                and data.get("instance_id")
+                and data.get("recovery_secret")
+            ):
+                return data
+            _LOGGER.warning(f"{rpc} answered without an instance identity")
+            return None
+
+        if status == STATUS_UNAVAILABLE or status >= 500 or status == 429:
+            return None
+
+        body = _parse_body(data)
+        if _is_permission_denied(body):
+            raise IdentityRefused(PERMISSION_DENIED)
+        if status == 401:
+            # A session problem, not a refusal of this installation: lost on
+            # the way (the next pass opens a new one) or its refresh failed
+            # (auth unreachable, session kept). Retried at the next pass.
+            return None
+        raise IdentityRefused(f"{rpc}_{status}")
+
+    async def register_instance(
+        self, ha_installation_id: str, name: str
+    ) -> dict[str, Any] | None:
+        """
+        Register this installation under the current anonymous identity.
+
+        Called again by the current owner, it rotates the recovery secret.
+
+        Args:
+            ha_installation_id: HA core.uuid value
+            name: Human-readable name of the instance
+
+        Returns:
+            {"instance_id", "recovery_secret"}, or None if unavailable
+
+        Raises:
+            IdentityRefused: The cloud refuses this installation
+        """
+        _LOGGER.info("Registering this installation with the cloud")
+        return await self._identity_rpc(
+            f"{self.rest_url}/rpc/register_instance",
+            {"p_ha_installation_id": ha_installation_id, "p_name": name},
+        )
+
+    async def reclaim_instance(
+        self, ha_installation_id: str, recovery_secret: str
+    ) -> dict[str, Any] | None:
+        """
+        Re-attach this installation's instance to the current identity.
+
+        Args:
+            ha_installation_id: HA core.uuid value
+            recovery_secret: Secret of the last register / reclaim
+
+        Returns:
+            {"instance_id", "recovery_secret"} (a new secret), or None if
+            unavailable
+
+        Raises:
+            IdentityRefused: Wrong secret, unknown or blocked installation
+        """
+        _LOGGER.info("Reclaiming this installation's instance with its secret")
+        return await self._identity_rpc(
+            f"{self.rest_url}/rpc/reclaim_instance",
+            {"p_ha_installation_id": ha_installation_id, "p_secret": recovery_secret},
+        )
+
+    async def instance_is_owned(self, instance_id: str) -> bool | None:
+        """
+        Tell whether the cloud attaches an instance to the current identity.
+
+        Row level security only shows the caller's own instance, so an
+        empty answer means "unknown to this identity" (orphan).
+
+        Args:
+            instance_id: The instance UUID kept locally
+
+        Returns:
+            True if visible, False if the cloud answers [] (orphan), None if
+            unavailable
+        """
+        status, rows = await self._http_get(
+            f"{self.rest_url}/{INSTANCES_TABLE}",
+            params={"select": "instance_id", "instance_id": f"eq.{instance_id}"},
+            operation="check instance ownership",
+        )
+        if status != 200 or not isinstance(rows, list):
+            return None
+        return bool(rows)
 
     # ========================================================================
     # Public API Methods
@@ -433,141 +947,42 @@ class SupabaseClient:
         else:
             return None
 
-    async def test_connection(self) -> bool:
-        """
-        Test the connection to Supabase.
-
-        This is used during configuration to verify credentials.
-
-        Returns:
-            True if connection successful, False otherwise
-        """
-        url = f"{self.rest_url}/"
-
-        # 401/404 are nominal outcomes here, so the helper must not log them.
-        # This is an explicit user action from the config flow: it must always
-        # try the network, hence bypass_circuit, while still updating the
-        # availability state like any other exchange.
-        status, _ = await self._http_get(
-            url,
-            timeout=5,
-            operation="test connection",
-            log_errors=False,
-            bypass_circuit=True,
-        )
-
-        # Any response (even 404) means we can connect and authenticate
-        if status in (200, 401, 404):
-            _LOGGER.info("Supabase connection test successful")
-            return True
-        else:
-            _LOGGER.warning(f"Supabase connection test failed: {status}")
-            return False
-
     async def async_ping(self) -> bool:
         """
-        Probe the backend with one light GET and report its availability.
+        Probe the backend with one light request and report its availability.
 
         Used by the cloud recovery timer so that a quiet house, which produces
         no other traffic, still detects the loss and the return of the cloud.
-        Read-only on the circuit: it never opens, closes or bypasses it beyond
-        what a regular call does, and sends nothing while the circuit is open.
+        With a session, one GET on ha_instances; without one (none yet, or
+        lost), one GET on auth/v1/health. Read-only on the circuit: it never
+        opens or closes it beyond what a regular call does, and sends nothing while the circuit is open or the cloud is disabled.
 
         Returns:
             True if the last exchange reached Supabase, False otherwise
             (including when the circuit is open and no request was sent)
         """
+        if not self.cloud_enabled:
+            return False
+
         if self._circuit_is_open():
             _LOGGER.debug(
                 f"Cloud probe skipped: circuit open until {self._circuit_open_until}"
             )
             return False
 
-        await self._http_get(
-            f"{self.rest_url}/{INSTANCES_TABLE}",
-            params={"select": "instance_id", "limit": "1"},
-            timeout=5,
-            operation="cloud probe",
-            log_errors=False,
-        )
+        if self.has_session():
+            await self._http_get(
+                f"{self.rest_url}/{INSTANCES_TABLE}",
+                params={"select": "instance_id", "limit": "1"},
+                timeout=5,
+                operation="cloud probe",
+                log_errors=False,
+            )
+        else:
+            await self._auth_request(
+                "get", "/health", timeout=5, operation="cloud probe"
+            )
         return self._available
-
-    async def get_instance_by_ha_id(
-        self, ha_installation_id: str
-    ) -> dict[str, Any] | None:
-        """
-        Get instance information by HA installation ID.
-
-        This method retrieves the instance record for a given HA installation fingerprint.
-
-        Args:
-            ha_installation_id: HA core.uuid value
-
-        Returns:
-            Instance data dictionary, {} if no instance exists for this
-            installation, or None if Supabase is unavailable
-        """
-        url = f"{self.rest_url}/{INSTANCES_TABLE}"
-
-        params = {
-            "ha_installation_id": f"eq.{ha_installation_id}",
-            "select": "*",
-        }
-
-        _LOGGER.debug(f"Looking up instance for HA installation: {ha_installation_id}")
-
-        status, data = await self._http_get(
-            url, params=params, operation="lookup instance"
-        )
-
-        if status == 200:
-            if data:
-                instance = data[0]
-                _LOGGER.debug(f"Found instance: {instance['instance_id']}")
-                return instance
-            else:
-                _LOGGER.debug(
-                    f"No instance found for HA installation: {ha_installation_id}"
-                )
-                return {}
-        else:
-            return None
-
-    async def create_new_instance(
-        self, ha_installation_id: str, instance_name: str = "Home Assistant"
-    ) -> dict[str, Any] | None:
-        """
-        Create a new instance record for an HA installation.
-
-        This method creates a new instance in the database using the get_or_create_instance function.
-
-        Args:
-            ha_installation_id: HA core.uuid value
-            instance_name: Human-readable name for the instance
-
-        Returns:
-            Created instance data, or None if creation failed or Supabase
-            is unavailable
-        """
-        # Use RPC to call the get_or_create_instance function
-        url = f"{self.rest_url}/rpc/get_or_create_instance"
-
-        payload = {
-            "p_ha_installation_id": ha_installation_id,
-            "p_instance_name": instance_name,
-        }
-
-        _LOGGER.info(f"Creating new instance for HA installation: {ha_installation_id}")
-
-        status, data = await self._http_post(url, payload, operation="create instance")
-
-        if status in (200, 201):
-            _LOGGER.info(f"Created instance with ID: {data}")
-
-            # Fetch the full instance data
-            return await self.get_instance_by_ha_id(ha_installation_id)
-        else:
-            return None
 
     async def update_instance_last_seen(self, instance_id: str) -> bool:
         """

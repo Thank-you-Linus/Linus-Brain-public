@@ -6,8 +6,11 @@ Tests the persistent storage of the cloud instance identity:
 - Save then load round-trip
 - Refusal to persist a falsy instance_id
 - Corruption recovery (load/save never raise)
+- The anonymous session and the recovery secret (TK-194): kept without an
+  instance_id, merged into one write, a version 1 file still read
 """
 
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -58,18 +61,22 @@ class TestInstanceStoreLoad:
         assert identity["instance_id"] == "instance-abc"
         assert identity["ha_installation_id"] == "ha-uuid-1"
 
-    async def test_load_ignores_payload_without_instance_id(
+    async def test_load_keeps_the_session_without_instance_id(
         self, instance_store, mock_store
     ):
-        """A payload missing instance_id is treated as no identity."""
+        """A session saved before the first register is kept, without identity."""
         mock_store.async_load.return_value = {
             "version": STORAGE_VERSION,
-            "ha_installation_id": "ha-uuid-1",
+            "access_token": "a",
+            "refresh_token": "r",
+            "expires_at": 1.0,
+            "user_id": "u",
         }
 
         identity = await instance_store.async_load()
 
-        assert identity == {}
+        assert "instance_id" not in identity
+        assert identity["refresh_token"] == "r"
 
     async def test_load_recovers_from_corrupted_store(self, instance_store, mock_store):
         """A corrupted store returns {} instead of raising."""
@@ -115,6 +122,124 @@ class TestInstanceStoreSave:
         saved = await instance_store.async_save("instance-abc", "ha-uuid-1")
 
         assert saved is False
+
+
+class TestSessionAndSecret:
+    """The anonymous session and the recovery secret (TK-194)."""
+
+    SESSION = {
+        "access_token": "access-1",
+        "refresh_token": "refresh-1",
+        "expires_at": 1_900_000_000.0,
+        "user_id": "user-1",
+    }
+
+    async def test_round_trip_with_session_and_secret(self, instance_store, mock_store):
+        """Identity, secret and session come back as written."""
+        assert await instance_store.async_save_session(self.SESSION)
+        assert await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+
+        payload = mock_store.async_save.call_args[0][0]
+        assert payload == {
+            "version": STORAGE_VERSION,
+            "instance_id": "instance-abc",
+            "ha_installation_id": "ha-uuid-1",
+            "recovery_secret": "s-1",
+            **self.SESSION,
+        }
+        mock_store.async_load.return_value = payload
+        assert await instance_store.async_load() == {
+            k: v for k, v in payload.items() if k != "version"
+        }
+
+    async def test_identity_and_secret_go_in_one_write(
+        self, instance_store, mock_store
+    ):
+        """The secret is never written apart from its instance_id."""
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+
+        assert mock_store.async_save.call_count == 1
+
+    async def test_saving_without_secret_keeps_the_stored_one(
+        self, instance_store, mock_store
+    ):
+        """async_save without a secret never erases the known one."""
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+        await instance_store.async_save("instance-abc", "ha-uuid-1")
+
+        assert mock_store.async_save.call_args[0][0]["recovery_secret"] == "s-1"
+
+    async def test_version_1_file_is_a_session_less_identity(
+        self, instance_store, mock_store
+    ):
+        """A file written before TK-194 (identity only) is still valid."""
+        mock_store.async_load.return_value = {
+            "version": 1,
+            "instance_id": "instance-abc",
+            "ha_installation_id": "ha-uuid-1",
+        }
+
+        assert await instance_store.async_load() == {
+            "instance_id": "instance-abc",
+            "ha_installation_id": "ha-uuid-1",
+        }
+
+    async def test_forget_instance_keeps_session_and_secret(
+        self, instance_store, mock_store
+    ):
+        """An orphan instance_id is dropped, the session and secret stay."""
+        await instance_store.async_save_session(self.SESSION)
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+
+        assert await instance_store.async_forget_instance()
+
+        payload = mock_store.async_save.call_args[0][0]
+        assert "instance_id" not in payload
+        assert payload["recovery_secret"] == "s-1"
+        assert payload["refresh_token"] == "refresh-1"
+
+    async def test_removing_the_session_keeps_the_identity(
+        self, instance_store, mock_store
+    ):
+        """A lost session is removed without touching the identity."""
+        await instance_store.async_save_session(self.SESSION)
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+
+        assert await instance_store.async_save_session(None)
+
+        payload = mock_store.async_save.call_args[0][0]
+        assert not set(self.SESSION) & set(payload)
+        assert payload["instance_id"] == "instance-abc"
+
+    async def test_failed_write_leaves_memory_unchanged(
+        self, instance_store, mock_store
+    ):
+        """A write failure keeps the previous record in memory."""
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+        mock_store.async_save.side_effect = OSError("disk full")
+
+        assert (
+            await instance_store.async_save("instance-new", "ha-uuid-1", "s-2") is False
+        )
+
+        mock_store.async_save.side_effect = None
+        await instance_store.async_save_session(self.SESSION)
+        payload = mock_store.async_save.call_args[0][0]
+        assert payload["instance_id"] == "instance-abc"
+        assert payload["recovery_secret"] == "s-1"
+
+    async def test_tokens_and_secret_are_never_logged(
+        self, instance_store, mock_store, caplog
+    ):
+        """No log line carries a token or the recovery secret."""
+        caplog.set_level(logging.DEBUG)
+        await instance_store.async_save_session(self.SESSION)
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-secret")
+        mock_store.async_load.return_value = mock_store.async_save.call_args[0][0]
+        await instance_store.async_load()
+
+        for value in ("access-1", "refresh-1", "s-secret"):
+            assert value not in caplog.text
 
 
 class TestInstanceStoreConfiguration:

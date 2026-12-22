@@ -14,7 +14,7 @@ Linus Brain transforme votre Home Assistant en système intelligent qui apprend 
 
 ## 📋 Prérequis
 
-- Home Assistant 2024.1.0 ou plus récent
+- Home Assistant 2024.12.0 ou plus récent
 - Compte Supabase gratuit (pour le cloud learning)
 - Entités assignées à des zones dans Home Assistant
 

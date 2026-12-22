@@ -37,7 +37,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, get_area_device_info, get_integration_device_info
+from .const import (
+    DOMAIN,
+    IDENTITY_BLOCKING_STATES,
+    get_area_device_info,
+    get_integration_device_info,
+)
 from .coordinator import LinusBrainCoordinator
 from .utils.dynamic_entity_manager import DynamicEntityManager
 
@@ -373,7 +378,6 @@ class LinusBrainSyncSensor(CoordinatorEntity, SensorEntity):
                 "apps_loaded": len(apps),
                 "assignments_loaded": len(assignments),
                 "is_fallback_data": is_fallback,
-                "supabase_url": self.coordinator.supabase_url,  # type: ignore[attr-defined]
                 "monitored_domains": get_monitored_domains(),
                 "presence_detection_domains": get_presence_detection_domains(),
             }
@@ -474,7 +478,6 @@ class LinusBrainErrorsSensor(CoordinatorEntity, SensorEntity):
         self._attr_extra_state_attributes = {
             "total_syncs": total_syncs,
             "success_rate": round(success_rate, 1),
-            "supabase_url": getattr(self.coordinator, "supabase_url", "Unknown"),
         }
 
 
@@ -754,6 +757,12 @@ class LinusBrainCloudHealthSensor(CoordinatorEntity, SensorEntity):
             is_degraded = status != "connected"
             last_successful_sync = last_sync
 
+        # A refused identity or a missing consent is an error, not an outage:
+        # the cloud answers (or must not be asked), and nothing goes up.
+        identity = self.coordinator.identity_state
+        if identity in IDENTITY_BLOCKING_STATES:
+            status = "error"
+
         self._attr_native_value = status
 
         # Change icon based on the final computed status
@@ -774,9 +783,10 @@ class LinusBrainCloudHealthSensor(CoordinatorEntity, SensorEntity):
             "total_syncs": sync_count,
             "total_errors": error_count,
             "instance_id": self.coordinator.instance_id,
+            "identity": identity,
+            "identity_reason": self.coordinator.identity_reason,
             "apps_loaded": apps_loaded,
             "activities_loaded": activities_loaded,
-            "supabase_url": self.coordinator.supabase_url,
             "is_degraded": is_degraded,
             "pending_light_actions": pending_light_actions,
             "insights_from_cache": recovery_status.get("insights_from_cache"),

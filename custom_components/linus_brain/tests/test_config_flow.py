@@ -2,25 +2,28 @@
 Tests for the Linus Brain config flow, including the trust contract consent.
 
 Covers the installation journey:
-- The connection check leads to the consent step (no entry created before it)
-- An already configured Supabase URL aborts with already_configured
+- Opening the flow goes straight to the consent step: no address, no key,
+  no network request (TK-194)
+- A second entry for the same Home Assistant installation aborts with
+  already_configured
 - The consent must be explicitly ticked, then is stored versioned and dated
 - The contract link follows the user's language: French page for French,
   English page for every other language
 - The options flow never touches the stored consent
-- Import is not supported, and existing entries without consent still load
+- The reauth flow asks for the consent again, without moving its first date
+- Import is not supported; an entry without consent loads, sends nothing
+  and starts the consent reauth
 """
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
-import aiohttp
 import pytest
 from freezegun import freeze_time
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import CONF_API_KEY, CONF_URL
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import instance_id as ha_instance_id
 from homeassistant.helpers.translation import async_get_translations
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -32,8 +35,7 @@ from ..const import (
     CONF_CONTRACT_ACCEPTED_AT,
     CONF_CONTRACT_VERSION,
     CONF_INACTIVE_TIMEOUT,
-    CONF_SUPABASE_KEY,
-    CONF_SUPABASE_URL,
+    CONFIG_ENTRY_VERSION,
     CONTRACT_SITE,
     CONTRACT_URL_EN,
     CONTRACT_URL_FR,
@@ -41,11 +43,8 @@ from ..const import (
     DOMAIN,
 )
 
-URL = "https://example.supabase.co"
-KEY = "fake-key"
 FROZEN_NOW = "2026-09-30T10:00:00+00:00"
-
-USER_INPUT = {CONF_URL: URL, CONF_API_KEY: KEY, CONF_INACTIVE_TIMEOUT: 90}
+EARLIER_CONSENT = "2026-09-01T08:00:00+00:00"
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -66,104 +65,61 @@ def expose_repo_integration(enable_custom_integrations):
         custom_components.__path__.append(root)
 
 
-def _mock_session(status: int | None = None, error: Exception | None = None):
-    """
-    Build a fake aiohttp session for validate_supabase_connection.
-
-    Args:
-        status: HTTP status returned by session.get
-        error: Exception raised by session.get instead of answering
-
-    Returns:
-        A MagicMock usable as the result of async_get_clientsession
-    """
-    session = MagicMock()
-    if error is not None:
-        session.get.side_effect = error
-    else:
-        response = MagicMock()
-        response.status = status
-        context = MagicMock()
-        context.__aenter__ = AsyncMock(return_value=response)
-        context.__aexit__ = AsyncMock(return_value=False)
-        session.get.return_value = context
-    return session
-
-
-async def _start_user_step(hass, user_input=USER_INPUT):
-    """Start the flow and submit the user step with a validated connection."""
-    result = await hass.config_entries.flow.async_init(
+async def _start_user_step(hass):
+    """Open the flow: it must land directly on the consent step."""
+    return await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "user"
 
-    with patch(
-        "custom_components.linus_brain.config_flow.validate_supabase_connection",
-        AsyncMock(return_value={"status": "ok"}),
+
+class TestOpening:
+    """Opening the flow asks for nothing but the consent."""
+
+    async def test_opening_lands_on_consent_without_any_request(
+        self, hass, enable_custom_integrations, aioclient_mock
     ):
-        return await hass.config_entries.flow.async_configure(
-            result["flow_id"], user_input
-        )
-
-
-class TestConnectionValidation:
-    """The connection check leads to consent or to an error."""
-
-    @pytest.mark.parametrize("status", [200, 401, 404])
-    async def test_reachable_statuses_lead_to_consent(
-        self, hass, enable_custom_integrations, status
-    ):
-        """200, 401 and 404 validate the connection: no entry before consent."""
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": config_entries.SOURCE_USER}
-        )
-        with patch(
-            "custom_components.linus_brain.config_flow.async_get_clientsession",
-            return_value=_mock_session(status=status),
-        ):
-            result = await hass.config_entries.flow.async_configure(
-                result["flow_id"], USER_INPUT
-            )
+        """No URL or key form, no HTTP request, no entry before consent."""
+        result = await _start_user_step(hass)
 
         assert result["type"] is FlowResultType.FORM
         assert result["step_id"] == "consent"
+        assert list(result["data_schema"].schema) == ["accept_contract"]
+        assert aioclient_mock.call_count == 0
         assert hass.config_entries.async_entries(DOMAIN) == []
 
-    @pytest.mark.parametrize(
-        "session",
-        [
-            _mock_session(status=500),
-            _mock_session(error=aiohttp.ClientError("boom")),
-        ],
-        ids=["status_500", "client_error"],
-    )
-    async def test_unreachable_shows_cannot_connect(
-        self, hass, enable_custom_integrations, session
+    @pytest.mark.parametrize("language", ["fr", "en"])
+    async def test_texts_never_ask_for_an_address_or_a_key(
+        self, hass, enable_custom_integrations, language
     ):
-        """A 500 or a network error keeps the user step with cannot_connect."""
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": config_entries.SOURCE_USER}
-        )
+        """No translated text of the flow mentions a URL, a key or Supabase."""
+        translations = await async_get_translations(hass, language, "config", [DOMAIN])
+        texts = " ".join(translations.values()).lower()
+        for word in ("supabase", "api key", "clé api", "clé d'api", "url du"):
+            assert word not in texts, word
+
+    async def test_unique_id_is_the_installation_id(
+        self, hass, enable_custom_integrations
+    ):
+        """The entry is unique per Home Assistant installation."""
+        result = await _start_user_step(hass)
         with patch(
-            "custom_components.linus_brain.config_flow.async_get_clientsession",
-            return_value=session,
+            "custom_components.linus_brain.async_setup_entry", return_value=True
         ):
             result = await hass.config_entries.flow.async_configure(
-                result["flow_id"], USER_INPUT
+                result["flow_id"], {"accept_contract": True}
             )
+            await hass.async_block_till_done()
 
-        assert result["type"] is FlowResultType.FORM
-        assert result["step_id"] == "user"
-        assert result["errors"] == {"base": "cannot_connect"}
-        assert hass.config_entries.async_entries(DOMAIN) == []
+        assert result["result"].unique_id == await ha_instance_id.async_get(hass)
+        assert result["result"].version == CONFIG_ENTRY_VERSION == 2
 
     async def test_already_configured_aborts(self, hass, enable_custom_integrations):
-        """The same Supabase URL aborts with already_configured (not cannot_connect)."""
+        """A second entry for the same installation aborts with already_configured."""
         MockConfigEntry(
             domain=DOMAIN,
-            unique_id=f"{DOMAIN}_{URL}",
-            data={CONF_SUPABASE_URL: URL, CONF_SUPABASE_KEY: KEY},
+            unique_id=await ha_instance_id.async_get(hass),
+            version=CONFIG_ENTRY_VERSION,
+            data={CONF_CONTRACT_ACCEPTED: True},
         ).add_to_hass(hass)
 
         result = await _start_user_step(hass)
@@ -218,14 +174,12 @@ class TestConsentStep:
         assert result["type"] is FlowResultType.CREATE_ENTRY
         assert result["title"] == "Linus Brain"
         assert result["data"] == {
-            CONF_SUPABASE_URL: URL,
-            CONF_SUPABASE_KEY: KEY,
             CONF_CONTRACT_ACCEPTED: True,
             CONF_CONTRACT_VERSION: "1",
             CONF_CONTRACT_ACCEPTED_AT: FROZEN_NOW,
         }
-        assert result["options"] == _build_options(USER_INPUT)
-        assert result["options"][CONF_INACTIVE_TIMEOUT] == 90
+        assert result["options"] == _build_options({})
+        assert result["options"][CONF_INACTIVE_TIMEOUT] == 60
 
     async def test_options_flow_keeps_consent(self, hass, enable_custom_integrations):
         """Submitting the options flow leaves the consent keys of data intact."""
@@ -319,6 +273,86 @@ class TestContractLinkByLanguage:
         assert CONTRACT_URL_FR not in description
 
 
+class TestReauth:
+    """The consent reauth of an entry that lacks it."""
+
+    async def _entry(self, hass, data):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id=await ha_instance_id.async_get(hass),
+            version=CONFIG_ENTRY_VERSION,
+            data=data,
+            options=_build_options({}),
+        )
+        entry.add_to_hass(hass)
+        return entry
+
+    async def test_ticked_box_stores_consent_and_reloads(
+        self, hass, enable_custom_integrations
+    ):
+        """Accepting stores the dated consent and reloads the entry."""
+        entry = await self._entry(hass, {})
+        result = await entry.start_reauth_flow(hass)
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "reauth_confirm"
+        assert result["description_placeholders"]["contract_version"] == (
+            CONTRACT_VERSION
+        )
+
+        with (
+            freeze_time(FROZEN_NOW),
+            patch.object(
+                hass.config_entries, "async_reload", AsyncMock(return_value=True)
+            ) as reload,
+        ):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], {"accept_contract": True}
+            )
+            await hass.async_block_till_done()
+
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "reauth_successful"
+        assert entry.data == {
+            CONF_CONTRACT_ACCEPTED: True,
+            CONF_CONTRACT_VERSION: CONTRACT_VERSION,
+            CONF_CONTRACT_ACCEPTED_AT: FROZEN_NOW,
+        }
+        reload.assert_awaited_once_with(entry.entry_id)
+
+    async def test_first_consent_date_is_kept(self, hass, enable_custom_integrations):
+        """An earlier consent date is never overwritten by the reauth."""
+        entry = await self._entry(
+            hass,
+            {CONF_CONTRACT_ACCEPTED: False, CONF_CONTRACT_ACCEPTED_AT: EARLIER_CONSENT},
+        )
+        result = await entry.start_reauth_flow(hass)
+        with (
+            freeze_time(FROZEN_NOW),
+            patch.object(
+                hass.config_entries, "async_reload", AsyncMock(return_value=True)
+            ),
+        ):
+            await hass.config_entries.flow.async_configure(
+                result["flow_id"], {"accept_contract": True}
+            )
+            await hass.async_block_till_done()
+
+        assert entry.data[CONF_CONTRACT_ACCEPTED] is True
+        assert entry.data[CONF_CONTRACT_ACCEPTED_AT] == EARLIER_CONSENT
+
+    async def test_unticked_box_is_refused(self, hass, enable_custom_integrations):
+        """An unticked box keeps the form and changes nothing."""
+        entry = await self._entry(hass, {})
+        result = await entry.start_reauth_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"accept_contract": False}
+        )
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["errors"] == {"base": "consent_required"}
+        assert entry.data == {}
+
+
 class TestImportAndMigration:
     """Import is refused; existing entries are untouched."""
 
@@ -327,44 +361,49 @@ class TestImportAndMigration:
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": config_entries.SOURCE_IMPORT},
-            data=USER_INPUT,
+            data={CONF_INACTIVE_TIMEOUT: 90},
         )
 
         assert result["type"] is FlowResultType.ABORT
         assert result["reason"] == "import_not_supported"
         assert hass.config_entries.async_entries(DOMAIN) == []
 
-    async def test_existing_entry_without_consent_loads(
-        self, hass, enable_custom_integrations
+    async def test_entry_without_consent_sends_nothing_and_asks_again(
+        self, hass, enable_custom_integrations, aioclient_mock
     ):
-        """An entry created before the consent still sets up, with no new flow."""
-        assert LinusBrainConfigFlow.VERSION == 1
+        """An entry without consent loads, sends nothing and starts the reauth."""
+        assert LinusBrainConfigFlow.VERSION == CONFIG_ENTRY_VERSION
 
         entry = MockConfigEntry(
             domain=DOMAIN,
-            data={CONF_SUPABASE_URL: URL, CONF_SUPABASE_KEY: KEY},
+            unique_id="ha-installation-uuid-0001",
+            version=CONFIG_ENTRY_VERSION,
+            data={},
             options={},
         )
         entry.add_to_hass(hass)
         hass.data["core.uuid"] = "ha-installation-uuid-0001"
         entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
 
-        client = AsyncMock()
-        client.get_instance_by_ha_id.return_value = None
-        client.create_new_instance.return_value = None
-        client.update_instance_last_seen.return_value = None
-        client.fetch_area_insights.return_value = None
-        client.fetch_activity_types.return_value = None
-        client.fetch_app_with_actions.return_value = None
-
-        with (
-            patch.object(coordinator_module, "SupabaseClient", return_value=client),
-            patch.object(
-                hass.config_entries,
-                "async_forward_entry_setups",
-                AsyncMock(return_value=True),
-            ),
+        with patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(return_value=True),
         ):
             assert await async_setup_entry(hass, entry) is True
+            await hass.async_block_till_done()
 
-        assert hass.config_entries.flow.async_progress() == []
+        assert aioclient_mock.call_count == 0
+        coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        assert coordinator.identity_state == coordinator_module.IDENTITY_NO_CONSENT
+        flows = hass.config_entries.flow.async_progress()
+        assert [flow["context"]["source"] for flow in flows] == [
+            config_entries.SOURCE_REAUTH
+        ]
+
+        # The test drove async_setup_entry itself, so it owes the unload: the
+        # setup armed two time intervals through entry.async_on_unload, and the
+        # cleanup check of HA 2024.12 fails on any timer left behind.
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert entry.state is ConfigEntryState.NOT_LOADED

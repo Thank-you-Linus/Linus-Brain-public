@@ -328,24 +328,23 @@ CREATE TABLE automation_rules (
 1. Go to **Configuration** → **Integrations**
 2. Click **"+ Add Integration"**
 3. Search for **"Linus Brain"**
-4. Enter your Supabase credentials:
-   - **Supabase URL**: Your project URL (e.g., `https://abcdefgh.supabase.co`)
-   - **Supabase API Key**: Your project's public `anon` key (see below)
+4. Read and accept the **Trust contract** — the only step: no address, no key
 5. Click **Submit**
 
-The integration will validate the connection and create diagnostic sensors.
+The integration ships with the Linus cloud address and its *publishable* key: nothing is typed. On
+first start it opens an anonymous session, registers the installation and keeps a recovery secret
+locally (never logged). An entry created by an older version, with a typed URL and key, is migrated
+in place on the next start (entities, options, consent kept).
 
-#### 🔑 API Key
+#### 🔑 Embedded key
 
-A household is configured with **the public `anon` key only**:
-📍 Supabase Dashboard → Settings → API → "anon public".
-
-The `service_role` key bypasses every protection: it stays with the database maintainer and is
-never entered in Home Assistant.
+The embedded key is public by design (Supabase *publishable* key). The `service_role` / secret keys
+bypass every protection: they stay with the database maintainer and are never embedded (a test
+refuses one).
 
 #### 🔒 Row-Level Security (RLS)
 
-Every table has Row-Level Security. The `anon` key can only do what the integration needs:
+Every table has Row-Level Security. Each home, through its anonymous session, can only do what the integration needs for its own instance:
 register the instance and update its `last_seen`, insert light actions, read activities, apps,
 app actions and global insights. Everything else is refused.
 

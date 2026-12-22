@@ -13,6 +13,8 @@ Key responsibilities:
   activities re-sync -> insights reload -> pending light-action replay
 - Stop the sequence at the first failing step and leave the latch disarmed, so
   the next probe replays the whole sequence from the beginning
+- Never run a pass while the identity is refused or the trust contract is not
+  accepted: a server that answers "no" must not be asked again every minute
 - Expose a synchronous, I/O-free observability snapshot (`get_status()`)
   consumed by the `sensor.linus_brain_cloud_health` diagnostic sensor
 """
@@ -22,7 +24,10 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from ..const import IDENTITY_BLOCKING_STATES
+
 _LOGGER = logging.getLogger(__name__)
+
 
 # --- Transitional joints (tickets 02 / 03 / 04) ------------------------------
 # This ticket CONSUMES symbols owned by upstream tickets. Until those are
@@ -222,6 +227,12 @@ class CloudRecoveryManager:
         Scheduled by `async_track_time_interval`. Only the edges are logged: the
         Supabase client owns per-call failure logging.
         """
+        if self.coordinator.identity_state in IDENTITY_BLOCKING_STATES:
+            # Nothing may reach the cloud before the trust contract is
+            # accepted, nor after a refusal: a server that answered "no" is not
+            # asked again until a restart or the sync_now service.
+            return
+
         try:
             available = await self._is_available()
         except Exception as err:
@@ -239,7 +250,11 @@ class CloudRecoveryManager:
             self._notify_listeners()
             return
 
-        if self._was_available:
+        # An identity still due (auth unreachable at startup, session lost)
+        # needs a pass even without an unavailable -> available edge.
+        needs_identity = self.coordinator.identity_pending()
+
+        if self._was_available and not needs_identity:
             return
 
         if self._lock.locked():

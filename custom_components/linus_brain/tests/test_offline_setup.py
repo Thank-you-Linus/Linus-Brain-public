@@ -17,8 +17,8 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from .. import PLATFORMS, async_setup_entry
 from .. import coordinator as coordinator_module
-from ..const import CONF_SUPABASE_KEY, CONF_SUPABASE_URL, DOMAIN
-from ..coordinator import LinusBrainCoordinator
+from ..const import CONF_CONTRACT_ACCEPTED, CONFIG_ENTRY_VERSION, DOMAIN
+from ..coordinator import IdentityUnavailable, LinusBrainCoordinator
 from ..utils.app_storage import AppStorage
 from ..utils.insights_manager import InsightsManager
 
@@ -26,31 +26,55 @@ HA_UUID = "ha-installation-uuid-0001"
 INSTANCE_ID = "cloud-instance-uuid-0001"
 
 
-def _make_supabase_client(*, available: bool) -> AsyncMock:
+class _FakeClient:
     """
-    Build a Supabase client mock.
+    Supabase client double for the identity path.
 
-    Args:
-        available: True for a reachable database returning a known instance,
-            False for a database that never answers (None everywhere, which is
-            how SupabaseClient signals "unreachable")
-
-    Returns:
-        An AsyncMock usable as coordinator.supabase_client
+    available=True: the authentication and the RPCs answer (signup opens a
+    session, register returns INSTANCE_ID). available=False: nothing answers
+    (False / None everywhere, which is how SupabaseClient signals
+    "unreachable").
     """
-    client = AsyncMock()
 
-    if available:
-        client.get_instance_by_ha_id.return_value = {"instance_id": INSTANCE_ID}
-    else:
-        client.get_instance_by_ha_id.return_value = None
+    def __init__(self, *, available: bool) -> None:
+        self.available = available
+        self._session = False
+        self.session_needs_attach = False
+        self.async_signup = AsyncMock(side_effect=self._signup)
+        self.register_instance = AsyncMock(side_effect=self._register)
+        self.reclaim_instance = AsyncMock(side_effect=self._register)
+        self.instance_is_owned = AsyncMock(
+            side_effect=lambda _id: True if self.available else None
+        )
+        self.update_instance_last_seen = AsyncMock(return_value=available)
+        self.fetch_area_insights = AsyncMock(return_value=None)
+        self.fetch_activity_types = AsyncMock(return_value=None)
+        self.fetch_app_with_actions = AsyncMock(return_value=None)
+        self.async_ping = AsyncMock(return_value=available)
 
-    client.create_new_instance.return_value = None
-    client.update_instance_last_seen.return_value = None
-    client.fetch_area_insights.return_value = None
-    client.fetch_activity_types.return_value = None
-    client.fetch_app_with_actions.return_value = None
-    return client
+    def has_session(self) -> bool:
+        return self._session
+
+    def restore_session(self, stored) -> None:
+        if stored.get("access_token"):
+            self._session = True
+
+    async def _signup(self) -> bool:
+        if not self.available:
+            return False
+        self._session = True
+        self.session_needs_attach = True
+        return True
+
+    async def _register(self, *_args):
+        if not self.available:
+            return None
+        return {"instance_id": INSTANCE_ID, "recovery_secret": "secret-1"}
+
+
+def _make_supabase_client(*, available: bool) -> _FakeClient:
+    """Build a Supabase client double (see _FakeClient)."""
+    return _FakeClient(available=available)
 
 
 @pytest.fixture
@@ -58,10 +82,9 @@ def config_entry(hass):
     """Create and register a config entry for the integration."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data={
-            CONF_SUPABASE_URL: "https://example.supabase.co",
-            CONF_SUPABASE_KEY: "fake-key",
-        },
+        version=CONFIG_ENTRY_VERSION,
+        unique_id=HA_UUID,
+        data={CONF_CONTRACT_ACCEPTED: True},
         options={},
     )
     entry.add_to_hass(hass)
@@ -146,8 +169,8 @@ class TestOfflineSetup:
         assert coordinator.instance_id == INSTANCE_ID
 
         # The identity came from disk, not from the cloud
-        offline_client.get_instance_by_ha_id.assert_not_awaited()
-        offline_client.create_new_instance.assert_not_awaited()
+        offline_client.register_instance.assert_not_awaited()
+        offline_client.reclaim_instance.assert_not_awaited()
 
     async def test_identity_obtained_later_is_persisted(
         self, seeded_hass, config_entry, enable_custom_integrations
@@ -176,15 +199,13 @@ class TestOfflineSetup:
         # A brand new coordinator (simulating a restart) finds it on disk
         restarted = LinusBrainCoordinator(
             hass=seeded_hass,
-            supabase_url="https://example.supabase.co",
-            supabase_key="fake-key",
             config_entry=config_entry,
         )
         restarted.supabase_client = _make_supabase_client(available=False)
 
         assert await restarted.get_or_create_instance_id() == INSTANCE_ID
-        restarted.supabase_client.get_instance_by_ha_id.assert_not_awaited()
-        restarted.supabase_client.create_new_instance.assert_not_awaited()
+        restarted.supabase_client.register_instance.assert_not_awaited()
+        restarted.supabase_client.reclaim_instance.assert_not_awaited()
 
 
 class TestIdentityFingerprint:
@@ -196,14 +217,12 @@ class TestIdentityFingerprint:
         """A backup restored elsewhere must not claim another home's identity."""
         coordinator = LinusBrainCoordinator(
             hass=seeded_hass,
-            supabase_url="https://example.supabase.co",
-            supabase_key="fake-key",
             config_entry=config_entry,
         )
         coordinator.supabase_client = _make_supabase_client(available=False)
         await coordinator._instance_store.async_save(INSTANCE_ID, "some-other-home")
 
-        with pytest.raises(Exception, match="Supabase unavailable"):
+        with pytest.raises(IdentityUnavailable):
             await coordinator.get_or_create_instance_id()
 
         assert coordinator.instance_id is None
@@ -219,16 +238,14 @@ class TestIdentityFingerprint:
 
         coordinator = LinusBrainCoordinator(
             hass=hass,
-            supabase_url="https://example.supabase.co",
-            supabase_key="fake-key",
             config_entry=config_entry,
         )
         coordinator.supabase_client = _make_supabase_client(available=False)
         await coordinator._instance_store.async_save(INSTANCE_ID, HA_UUID)
 
         assert await coordinator.get_or_create_instance_id() == INSTANCE_ID
-        coordinator.supabase_client.get_instance_by_ha_id.assert_not_awaited()
-        coordinator.supabase_client.create_new_instance.assert_not_awaited()
+        coordinator.supabase_client.register_instance.assert_not_awaited()
+        coordinator.supabase_client.reclaim_instance.assert_not_awaited()
 
 
 class TestUnknownInstanceConsumers:

@@ -16,6 +16,8 @@ from typing import Any
 from homeassistant.core import Context, HomeAssistant, State
 from homeassistant.util import dt as dt_util
 
+from ..const import IDENTITY_BLOCKING_STATES
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -233,7 +235,14 @@ class LightLearning:
             try:
                 instance_id = await self.coordinator.get_or_create_instance_id()
             except Exception as err:
-                _LOGGER.error(f"Failed to get instance ID for light action: {err}")
+                # Refused identity / no consent: already reported once, at the
+                # transition; one warning per light action would flood the log.
+                log = (
+                    _LOGGER.debug
+                    if self.coordinator.identity_state in IDENTITY_BLOCKING_STATES
+                    else _LOGGER.warning
+                )
+                log(f"No instance ID for light action, not sent: {err}")
                 return
 
             # Build payload

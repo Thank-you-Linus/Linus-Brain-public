@@ -86,16 +86,18 @@ Cela garantit :
 
 **Puis :** Configuration → Intégrations → "Ajouter" → "Linus Brain"
 
-### ⚙️ Configuration de la clé API Supabase
+### ⚙️ Rien à saisir
 
-Un foyer se configure avec **la clé publique `anon`**, et seulement elle : Supabase Dashboard →
-Settings → API → "anon public".
+L'installation ne demande **ni adresse ni clé** : une seule étape, le Contrat de confiance à
+accepter. L'intégration embarque l'adresse du cloud Linus et sa clé *publishable*, publique par
+nature : elle n'ouvre rien seule, la sécurité par ligne (RLS) et la session anonyme de chaque foyer
+font le reste. Au premier démarrage, le foyer obtient son identité sans clé (session anonyme,
+enregistrement de l'installation, secret de récupération gardé localement).
 
-- La base est centrale : la sécurité par ligne (RLS) ne laisse à la clé `anon` que ce dont
-  l'intégration a besoin (enregistrer l'instance, envoyer les actions de lumière, lire la
-  configuration et les insights globaux).
-- La clé `service_role` contourne toute protection : elle reste chez le mainteneur de
-  la base et ne se saisit jamais dans Home Assistant.
+Une entrée créée avant cette version, avec une adresse et une clé saisies, est migrée sur place au
+démarrage suivant : entités, options, consentement et phase d'apprentissage sont gardés. Seule
+exception : si l'adresse saisie n'était pas le cloud Linus, le Contrat de confiance est redemandé
+avant tout envoi.
 
 Consultez le [guide complet d'installation](custom_components/linus_brain/QUICKSTART.md) pour les détails.
 

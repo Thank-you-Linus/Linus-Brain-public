@@ -106,6 +106,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         for entry_id, entry_data in hass.data.get(DOMAIN, {}).items():
             coordinator = entry_data.get("coordinator")
             if coordinator:
+                # An explicit sync_now is the only way, besides a restart, to
+                # retry an identity the cloud refused: one new attempt.
+                coordinator.async_rearm_identity()
+
                 # First, sync activities/apps from cloud
                 from homeassistant.helpers.area_registry import (
                     async_get as async_get_area_registry,
@@ -113,7 +117,16 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
                 area_registry = async_get_area_registry(hass)
                 area_ids = [area.id for area in area_registry.async_list_areas()]
-                instance_id = await coordinator.get_or_create_instance_id()
+                try:
+                    instance_id = await coordinator.get_or_create_instance_id()
+                except Exception as err:
+                    # Unreachable cloud or refused identity: nothing to sync,
+                    # the local refresh below still runs.
+                    _LOGGER.warning(
+                        f"No cloud identity for entry {entry_id}, sync skipped: {err}"
+                    )
+                    await coordinator.async_refresh()
+                    continue
 
                 _LOGGER.info(
                     f"Syncing activities and apps from cloud for entry {entry_id}"

@@ -6,7 +6,8 @@ It learns presence patterns per area by collecting local signals and can later r
 automation rules based on AI analysis.
 
 Main responsibilities:
-- Initialize the integration with Supabase credentials
+- Initialize the integration (cloud destination fixed by the integration)
+- Migrate config entries v1 (typed Supabase URL and key) to v2
 - Set up the data coordinator for state management
 - Register event listeners for entity state changes
 - Load diagnostic sensor platforms
@@ -14,23 +15,28 @@ Main responsibilities:
 """
 
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import CONF_URL, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import area_registry
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import instance_id as ha_instance_id
 
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_registry import RegistryEntry
 
 from .const import (
-    CONF_SUPABASE_KEY,
+    CONF_CONTRACT_ACCEPTED,
     CONF_SUPABASE_URL,
+    CONFIG_ENTRY_VERSION,
     DOMAIN,
+    IDENTITY_BLOCKING_STATES,
+    LEGACY_CREDENTIAL_KEYS,
     RECOVERY_PROBE_INTERVAL,
+    SUPABASE_URL,
 )
 from .coordinator import LinusBrainCoordinator
 from .services import async_setup_services, async_unload_services
@@ -376,6 +382,73 @@ async def async_cleanup_orphaned_group_entities(
         _LOGGER.info("Removed orphaned group entity: %s", entity_id)
 
 
+def _typed_url_is_foreign(data: Mapping[str, Any]) -> bool:
+    """Tell whether a v1 entry's typed address is not the Linus cloud."""
+    typed = data.get(CONF_SUPABASE_URL) or data.get(CONF_URL)
+    if not isinstance(typed, str) or not typed.strip():
+        return False
+    return typed.strip().rstrip("/").lower() != SUPABASE_URL.rstrip("/").lower()
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """
+    Migrate a config entry to the current version, without any network.
+
+    v1 -> v2 (TK-194): the typed Supabase URL and key are dropped, the
+    unique_id becomes the Home Assistant installation id (uniqueness basis:
+    CONFIG_ENTRY_UNIQUE_ID_BASIS). Everything else is copied as is, including
+    the trust contract consent and its date (CONF_CONTRACT_ACCEPTED_AT is
+    never rewritten). Options, entry_id, entities and devices are untouched.
+    One exception: an entry whose typed address was not the Linus cloud
+    keeps its date but loses the consent (it covered the Linus cloud only),
+    so nothing goes to the Linus cloud before it is accepted again.
+
+    Args:
+        hass: Home Assistant instance
+        entry: Config entry to migrate
+
+    Returns:
+        True when the entry is at the current version, False when it cannot
+        be migrated (another entry already holds this installation): the
+        entry then stays in v1, intact and not loaded
+    """
+    if entry.version > CONFIG_ENTRY_VERSION:
+        # Downgrade from a future version: refuse rather than guess.
+        return False
+
+    if entry.version == 1:
+        ha_id = await ha_instance_id.async_get(hass)
+        for other in hass.config_entries.async_entries(DOMAIN):
+            if other.entry_id != entry.entry_id and other.unique_id == ha_id:
+                _LOGGER.warning(
+                    f"Linus Brain entry {entry.title} not migrated: another entry "
+                    "is already configured for this Home Assistant installation"
+                )
+                return False
+
+        data = {
+            key: value
+            for key, value in entry.data.items()
+            if key not in LEGACY_CREDENTIAL_KEYS
+        }
+        if _typed_url_is_foreign(entry.data) and data.get(CONF_CONTRACT_ACCEPTED):
+            # The consent covered the Linus cloud only, not an address the home
+            # typed itself: data now going to the Linus cloud needs it again
+            # (reauth; the first acceptance date is kept).
+            data[CONF_CONTRACT_ACCEPTED] = False
+            _LOGGER.warning(
+                f"Linus Brain entry {entry.title} sent its data to its own "
+                "Supabase address: the trust contract of the Linus cloud must "
+                "be accepted before anything is sent there"
+            )
+        hass.config_entries.async_update_entry(
+            entry, data=data, unique_id=ha_id, version=CONFIG_ENTRY_VERSION
+        )
+        _LOGGER.info("Linus Brain entry migrated to version 2 (no URL nor key)")
+
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """
     Set up Linus Brain from a config entry.
@@ -385,7 +458,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     Args:
         hass: Home Assistant instance
-        entry: Config entry containing Supabase URL and API key
+        entry: Config entry (trust contract consent and user options)
 
     Returns:
         True if setup was successful, False otherwise
@@ -396,33 +469,41 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # delays the setup nor depends on the database being reachable
     async_setup_learning_phase(hass, entry)
 
-    # Retrieve configuration from the config entry
-    supabase_url = entry.data.get(CONF_SUPABASE_URL)
-    supabase_key = entry.data.get(CONF_SUPABASE_KEY)
-
-    if not supabase_url or not supabase_key:
-        _LOGGER.error("Missing Supabase URL or API key in configuration")
-        raise ConfigEntryNotReady("Missing Supabase credentials")
+    # Consent barrier: without an accepted trust contract nothing goes to the
+    # cloud. The client is built disabled (no I/O at all), no identity is
+    # requested, and the consent is asked again through a reauth flow; the
+    # lighting keeps running on the local cache.
+    consent_given = entry.data.get(CONF_CONTRACT_ACCEPTED) is True
 
     # Initialize the data coordinator
     # This manages periodic updates and state aggregation
     coordinator = LinusBrainCoordinator(
         hass=hass,
-        supabase_url=supabase_url,
-        supabase_key=supabase_key,
         config_entry=entry,
+        cloud_enabled=consent_given,
     )
 
-    # Initialize app storage with cloud sync BEFORE first refresh
-    # This ensures ActivityTracker has activities available when it initializes
-    # The cloud may be unreachable and no identity persisted yet (first offline
-    # install): setup must still complete with an unknown instance_id rather
-    # than failing to load the integration entirely.
-    try:
-        instance_id = await coordinator.get_or_create_instance_id()
-    except Exception as err:
-        instance_id = None
-        _LOGGER.warning(f"Instance identity unavailable, continuing without it: {err}")
+    instance_id = None
+    if not consent_given:
+        _LOGGER.warning(
+            "Trust contract not accepted: nothing is sent to the cloud until it is"
+        )
+        entry.async_start_reauth(hass)
+    else:
+        # Initialize app storage with cloud sync BEFORE first refresh, so
+        # ActivityTracker has activities available when it initializes. The
+        # cloud may be unreachable or refuse the identity: setup must still
+        # complete with an unknown instance_id rather than failing to load.
+        try:
+            instance_id = await coordinator.get_or_create_instance_id()
+        except Exception as err:
+            # A refusal was already reported once, by the coordinator
+            log = (
+                _LOGGER.debug
+                if coordinator.identity_state in IDENTITY_BLOCKING_STATES
+                else _LOGGER.warning
+            )
+            log(f"Instance identity unavailable, continuing without it: {err}")
 
     area_ids = [area.id for area in area_registry.async_get(hass).async_list_areas()]
 

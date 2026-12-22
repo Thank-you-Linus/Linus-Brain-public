@@ -1,14 +1,20 @@
 """
-Local storage for the cloud instance identity.
+Local storage for the cloud instance identity and its anonymous session.
 
-Persists the instance identity (`instance_id` + `ha_installation_id`) in
-.storage/linus_brain.instance so a Home Assistant restart does not require a
-cloud round-trip to recover it.
+Persists in .storage/linus_brain.instance:
+- the instance identity (`instance_id` + `ha_installation_id`), so a Home
+  Assistant restart does not require a cloud round-trip to recover it;
+- the anonymous Supabase session of this home (`access_token`,
+  `refresh_token`, `expires_at`, `user_id`);
+- the recovery secret returned by register_instance / reclaim_instance, the
+  only way to re-attach the instance to a new anonymous identity.
 
 Key responsibilities:
-- Persist the identity through Home Assistant's Store helper (atomic writes)
+- Persist everything through Home Assistant's Store helper (atomic writes)
+- Keep the session and the secret even when no instance_id is known yet
+- Read a version 1 file (identity only) as a valid, session-less identity
 - Survive a corrupted or missing store by returning an empty identity
-- Never raise: the setup path must stay loadable when the cloud is unreachable
+- Never raise, and never log a token nor the recovery secret
 """
 
 import asyncio
@@ -24,6 +30,10 @@ _LOGGER = logging.getLogger(__name__)
 
 STORAGE_VERSION = 1
 STORAGE_KEY = f"{DOMAIN}.instance"
+
+IDENTITY_FIELDS = ("instance_id", "ha_installation_id", "recovery_secret")
+SESSION_FIELDS = ("access_token", "refresh_token", "expires_at", "user_id")
+ALL_FIELDS = IDENTITY_FIELDS + SESSION_FIELDS
 
 
 class InstanceStore:
@@ -48,49 +58,84 @@ class InstanceStore:
 
     async def async_load(self) -> dict[str, Any]:
         """
-        Load the persisted identity from storage.
+        Load the persisted identity and session from storage.
 
         Returns:
-            Dictionary with "instance_id" and "ha_installation_id", or {} if
+            Dictionary holding the known fields among ALL_FIELDS (every field
+            is optional, a version 1 file only has the identity), or {} if
             nothing is persisted or the store could not be read
         """
         async with self._lock:
             try:
                 data = await self._store.async_load()
-
-                if data is None:
-                    _LOGGER.info("No persisted instance identity found in storage")
-                    self._identity = {}
-                    return self._identity
-
-                instance_id = data.get("instance_id")
-                if not instance_id:
-                    _LOGGER.info("Persisted instance identity has no instance_id")
-                    self._identity = {}
-                    return self._identity
-
-                self._identity = {
-                    "instance_id": instance_id,
-                    "ha_installation_id": data.get("ha_installation_id"),
-                }
-                _LOGGER.info(f"Loaded persisted instance identity: {instance_id}")
-
-                return self._identity
-
             except Exception as err:
-                _LOGGER.error(f"Failed to load instance identity from storage: {err}")
+                _LOGGER.warning(f"Failed to load instance identity from storage: {err}")
                 self._identity = {}
-                return self._identity
+                return dict(self._identity)
+
+            if not isinstance(data, dict):
+                _LOGGER.info("No persisted instance identity found in storage")
+                self._identity = {}
+                return dict(self._identity)
+
+            self._identity = {
+                field: data[field] for field in ALL_FIELDS if data.get(field)
+            }
+            if self._identity.get("instance_id"):
+                _LOGGER.info(
+                    f"Loaded persisted instance identity: {self._identity['instance_id']}"
+                )
+            else:
+                _LOGGER.info("Persisted instance identity has no instance_id")
+
+            return dict(self._identity)
+
+    async def _async_write(self, updates: dict[str, Any]) -> bool:
+        """
+        Merge updates into the known fields and persist them in one write.
+
+        A None value removes the field. Must be called with the lock held.
+
+        Args:
+            updates: Fields to set (or remove when None)
+
+        Returns:
+            True if the merged record was persisted, False otherwise (the
+            in-memory record is left unchanged in that case)
+        """
+        merged = dict(self._identity)
+        for field, value in updates.items():
+            if value is None:
+                merged.pop(field, None)
+            else:
+                merged[field] = value
+
+        try:
+            await self._store.async_save({"version": STORAGE_VERSION, **merged})
+        except Exception as err:
+            _LOGGER.warning(f"Failed to save instance identity to storage: {err}")
+            return False
+
+        self._identity = merged
+        return True
 
     async def async_save(
-        self, instance_id: str, ha_installation_id: str | None
+        self,
+        instance_id: str,
+        ha_installation_id: str | None,
+        recovery_secret: str | None = None,
     ) -> bool:
         """
-        Persist the instance identity.
+        Persist the instance identity, with its recovery secret, in one write.
+
+        The secret is rotated by every register / reclaim: the new one
+        replaces the old one, which is worthless from then on. When no secret
+        is given the stored one is kept.
 
         Args:
             instance_id: Cloud instance UUID
             ha_installation_id: HA installation fingerprint (core.uuid)
+            recovery_secret: Secret returned by register / reclaim, if any
 
         Returns:
             True if the identity was persisted, False otherwise
@@ -100,22 +145,40 @@ class InstanceStore:
                 _LOGGER.warning("Refusing to persist an empty instance_id")
                 return False
 
-            try:
-                data = {
-                    "version": STORAGE_VERSION,
-                    "instance_id": instance_id,
-                    "ha_installation_id": ha_installation_id,
-                }
+            updates: dict[str, Any] = {
+                "instance_id": instance_id,
+                "ha_installation_id": ha_installation_id,
+            }
+            if recovery_secret:
+                updates["recovery_secret"] = recovery_secret
 
-                await self._store.async_save(data)
-                self._identity = {
-                    "instance_id": instance_id,
-                    "ha_installation_id": ha_installation_id,
-                }
+            saved = await self._async_write(updates)
+            if saved:
                 _LOGGER.debug(f"Saved instance identity to storage: {instance_id}")
+            return saved
 
-                return True
+    async def async_forget_instance(self) -> bool:
+        """
+        Drop the stored instance_id (the cloud no longer attaches it to us).
 
-            except Exception as err:
-                _LOGGER.error(f"Failed to save instance identity to storage: {err}")
-                return False
+        The session and the recovery secret are kept.
+
+        Returns:
+            True if the change was persisted, False otherwise
+        """
+        async with self._lock:
+            return await self._async_write({"instance_id": None})
+
+    async def async_save_session(self, session: dict[str, Any] | None) -> bool:
+        """
+        Persist the anonymous session, or remove it when None.
+
+        Args:
+            session: Dictionary with the SESSION_FIELDS, or None
+
+        Returns:
+            True if the session was persisted, False otherwise
+        """
+        async with self._lock:
+            updates = {field: (session or {}).get(field) for field in SESSION_FIELDS}
+            return await self._async_write(updates)

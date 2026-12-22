@@ -2,20 +2,23 @@
 Config Flow for Linus Brain Integration
 
 This module handles the UI-based configuration flow for setting up the Linus Brain
-integration. Users can input their Supabase credentials (URL and API key) through
-the Home Assistant UI.
+integration. Nothing is typed but the consent: the cloud destination is fixed by
+the integration (const.SUPABASE_URL), and the only step is the versioned trust
+contract. A reauth flow asks for that consent again when an entry lacks it.
+
+Uniqueness: one entry per Home Assistant installation. The unique_id is the
+installation id (homeassistant.helpers.instance_id, core.uuid; see
+CONFIG_ENTRY_UNIQUE_ID_BASIS), read without any network request.
 """
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
-import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.const import CONF_API_KEY, CONF_URL
-from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import instance_id as ha_instance_id
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -28,9 +31,8 @@ from .const import (
     CONF_OCCUPIED_INACTIVE_TIMEOUT,
     CONF_OCCUPIED_THRESHOLD,
     CONF_PRESENCE_DETECTION_CONFIG,
-    CONF_SUPABASE_KEY,
-    CONF_SUPABASE_URL,
     CONF_USE_SUN_ELEVATION,
+    CONFIG_ENTRY_VERSION,
     CONTRACT_SITE,
     CONTRACT_VERSION,
     DEFAULT_DARK_THRESHOLD_LUX,
@@ -41,106 +43,17 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# Configuration schema for user input
-CONFIG_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_URL, description="Supabase URL"): str,
-        vol.Required(CONF_API_KEY, description="Supabase API Key"): str,
-        vol.Optional(
-            CONF_USE_SUN_ELEVATION,
-            default=True,
-            description="Use sun elevation for darkness detection",
-        ): bool,
-        vol.Optional(
-            CONF_DARK_LUX_THRESHOLD,
-            default=DEFAULT_DARK_THRESHOLD_LUX,
-            description="Lux threshold below which area is considered dark",
-        ): vol.All(vol.Coerce(float), vol.Range(min=0, max=1000)),
-        vol.Optional(
-            CONF_INACTIVE_TIMEOUT,
-            default=60,
-            description="Timeout in seconds before area becomes inactive (from movement)",
-        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=3600)),
-        vol.Optional(
-            CONF_OCCUPIED_THRESHOLD,
-            default=300,
-            description="Duration in seconds before area is considered occupied",
-        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=7200)),
-        vol.Optional(
-            CONF_OCCUPIED_INACTIVE_TIMEOUT,
-            default=300,
-            description="Timeout in seconds before area becomes inactive (from occupied)",
-        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=7200)),
-        vol.Optional(
-            CONF_ENVIRONMENTAL_CHECK_INTERVAL,
-            default=DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL,
-            description="Minimum seconds between two turn-ons caused by darkness",
-        ): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
-    }
-)
-
-
-async def validate_supabase_connection(
-    hass: HomeAssistant, url: str, api_key: str
-) -> dict[str, Any]:
-    """
-    Validate the Supabase connection by attempting a simple request.
-
-    This function tests the provided credentials by making a request to the
-    Supabase API to ensure connectivity and authentication work.
-
-    Args:
-        hass: Home Assistant instance
-        url: Supabase project URL
-        api_key: Supabase public anon key
-
-    Returns:
-        Dictionary with validation result
-
-    Raises:
-        Exception: If connection or authentication fails
-    """
-    session = async_get_clientsession(hass)
-
-    # Test connection with a simple REST API call
-    # We'll try to access the health endpoint or a simple query
-    test_url = f"{url.rstrip('/')}/rest/v1/"
-    headers = {
-        "apikey": api_key,
-        "Authorization": f"Bearer {api_key}",
-    }
-
-    try:
-        async with session.get(
-            test_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
-        ) as response:
-            if response.status in (200, 401, 404):
-                # 200: Success
-                # 401/404: Endpoint exists but might need proper table setup
-                # Either way, connection is established
-                _LOGGER.info("Supabase connection validated successfully")
-                return {"status": "ok"}
-            else:
-                _LOGGER.error(f"Supabase returned status {response.status}")
-                raise Exception(f"Unexpected status code: {response.status}")
-
-    except aiohttp.ClientError as err:
-        _LOGGER.error(f"Connection error to Supabase: {err}")
-        raise Exception(f"Cannot connect to Supabase: {err}")
-    except Exception as err:
-        _LOGGER.error(f"Validation error: {err}")
-        raise
-
 
 def _build_options(user_input: dict[str, Any]) -> dict[str, Any]:
     """
-    Build the config entry options from the user step input.
+    Build the config entry options, with defaults for the settings left empty.
 
     Args:
-        user_input: Data submitted in the user step
+        user_input: Settings already chosen ({} at install: every default,
+            each one adjustable afterwards in the options flow)
 
     Returns:
-        Options dictionary, with defaults for the settings left empty
+        Options dictionary
     """
     return {
         CONF_USE_SUN_ELEVATION: user_input.get(CONF_USE_SUN_ELEVATION, True),
@@ -169,11 +82,7 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     This class manages the step-by-step configuration process through the UI.
     """
 
-    VERSION = 1
-
-    def __init__(self) -> None:
-        """Initialize the flow with no user step input yet."""
-        self._user_input: dict[str, Any] = {}
+    VERSION = CONFIG_ENTRY_VERSION
 
     @staticmethod
     def async_get_options_flow(
@@ -184,50 +93,44 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> Any:
         """
-        Handle the initial step of the config flow.
+        Handle the initial step of the config flow: no form, straight to consent.
 
-        This is called when the user initiates the integration setup from the UI.
+        The entry is unique per Home Assistant installation; a second one for
+        the same installation aborts with already_configured. No network.
 
         Args:
-            user_input: Dictionary containing user input, None on first display
+            user_input: Unused (the step shows no form)
 
         Returns:
-            FlowResult indicating next step or completion
+            FlowResult of the consent step, or an abort
         """
-        errors: dict[str, str] = {}
+        ha_id = await ha_instance_id.async_get(self.hass)
+        await self.async_set_unique_id(ha_id)
+        self._abort_if_unique_id_configured()
+        return await self.async_step_consent()
 
-        if user_input is not None:
-            # User has submitted the form
-            url = user_input[CONF_URL]
-            api_key = user_input[CONF_API_KEY]
+    def _show_consent_form(self, step_id: str, errors: dict[str, str]) -> Any:
+        """
+        Show the trust contract form, shared by consent and reauth_confirm.
 
-            try:
-                # Validate the connection
-                await validate_supabase_connection(self.hass, url, api_key)
-            except Exception as err:
-                _LOGGER.error(f"Configuration validation failed: {err}")
-                errors["base"] = "cannot_connect"
-            else:
-                # Create a unique ID for this config entry. Kept outside the
-                # try block: AbortFlow must not be swallowed as cannot_connect.
-                await self.async_set_unique_id(f"{DOMAIN}_{url}")
-                self._abort_if_unique_id_configured()
+        Args:
+            step_id: Step showing the form
+            errors: Errors to display
 
-                # No entry is created before the explicit consent
-                self._user_input = user_input
-                return await self.async_step_consent()
-
-        # Show the configuration form
+        Returns:
+            FlowResult showing the form
+        """
         return self.async_show_form(
-            step_id="user",
-            data_schema=CONFIG_SCHEMA,
+            step_id=step_id,
+            data_schema=vol.Schema(
+                {vol.Required("accept_contract", default=False): bool}
+            ),
             errors=errors,
+            # Each translation adds its own page path to the site (see
+            # CONTRACT_URL_FR/EN), so the link follows the user's language.
             description_placeholders={
-                "docs_url": "https://github.com/Thank-you-Linus/Linus-Brain",
-                "use_sun_elevation_info": (
-                    "Utilisez l'élévation du soleil en plus de la luminosité pour détecter l'obscurité. "
-                    "Recommandé pour la plupart des installations."
-                ),
+                "contract_site": CONTRACT_SITE,
+                "contract_version": CONTRACT_VERSION,
             },
         )
 
@@ -251,29 +154,63 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_create_entry(
                     title="Linus Brain",
                     data={
-                        CONF_SUPABASE_URL: self._user_input[CONF_URL],
-                        CONF_SUPABASE_KEY: self._user_input[CONF_API_KEY],
                         CONF_CONTRACT_ACCEPTED: True,
                         CONF_CONTRACT_VERSION: CONTRACT_VERSION,
                         CONF_CONTRACT_ACCEPTED_AT: dt_util.utcnow().isoformat(),
                     },
-                    options=_build_options(self._user_input),
+                    options=_build_options({}),
                 )
             errors["base"] = "consent_required"
 
-        return self.async_show_form(
-            step_id="consent",
-            data_schema=vol.Schema(
-                {vol.Required("accept_contract", default=False): bool}
-            ),
-            errors=errors,
-            # Each translation adds its own page path to the site (see
-            # CONTRACT_URL_FR/EN), so the link follows the user's language.
-            description_placeholders={
-                "contract_site": CONTRACT_SITE,
-                "contract_version": CONTRACT_VERSION,
-            },
-        )
+        return self._show_consent_form("consent", errors)
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> Any:
+        """
+        Start the consent reauth of an entry without an accepted contract.
+
+        Args:
+            entry_data: Current data of the entry
+
+        Returns:
+            FlowResult of the reauth_confirm step
+        """
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        """
+        Ask for the trust contract again, then reload the entry.
+
+        A consent date already present is never overwritten: the learning
+        phase starts at the first acceptance.
+
+        Args:
+            user_input: Dictionary containing the consent box, None on first display
+
+        Returns:
+            FlowResult showing the form again, or aborting with
+            reauth_successful
+        """
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            if user_input.get("accept_contract"):
+                entry = self.hass.config_entries.async_get_entry(
+                    self.context["entry_id"]
+                )
+                if entry is None:
+                    return self.async_abort(reason="reauth_entry_missing")
+                data = {
+                    **entry.data,
+                    CONF_CONTRACT_ACCEPTED: True,
+                    CONF_CONTRACT_VERSION: CONTRACT_VERSION,
+                }
+                data.setdefault(CONF_CONTRACT_ACCEPTED_AT, dt_util.utcnow().isoformat())
+                return self.async_update_reload_and_abort(entry, data=data)
+            errors["base"] = "consent_required"
+
+        return self._show_consent_form("reauth_confirm", errors)
 
     async def async_step_import(self, import_config: dict[str, Any]) -> Any:
         """

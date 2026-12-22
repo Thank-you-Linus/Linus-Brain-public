@@ -14,7 +14,7 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from ..const import CONF_SUPABASE_KEY, CONF_SUPABASE_URL, DOMAIN
+from ..const import CONF_CONTRACT_ACCEPTED, CONFIG_ENTRY_VERSION, DOMAIN
 
 # Import pytest-homeassistant-custom-component plugin fixtures
 pytest_plugins = ["pytest_homeassistant_custom_component"]
@@ -65,10 +65,8 @@ def mock_config_entry():
     """Mock config entry."""
     entry = MagicMock()
     entry.entry_id = "test_entry"
-    entry.data = {
-        CONF_SUPABASE_URL: "https://test.supabase.co",
-        CONF_SUPABASE_KEY: "test_key",
-    }
+    entry.version = CONFIG_ENTRY_VERSION
+    entry.data = {CONF_CONTRACT_ACCEPTED: True}
     return entry
 
 

@@ -31,11 +31,13 @@ class FakeSupabaseClient:
 
     def __init__(self, available: bool = True) -> None:
         self.available = available
+        self.pings = 0
 
     def is_available(self) -> bool:
         return self.available
 
     async def async_ping(self) -> bool:
+        self.pings += 1
         return self.available
 
 
@@ -66,12 +68,16 @@ class FakeCoordinator:
         self._calls = calls
         self.supabase_client = FakeSupabaseClient(available)
         self.app_storage = FakeAppStorage(calls)
-        self.supabase_url = "https://test.supabase.co"
         self.instance_id = "instance-1"
+        self.identity_state = "ok"
+        self.pending = False
         self.last_sync_time = None
         self.sync_count = 1
         self.error_count = 0
         self.listener_updates = 0
+
+    def identity_pending(self) -> bool:
+        return self.pending
 
     async def get_or_create_instance_id(self) -> str:
         if "identity" not in self._calls:
@@ -162,6 +168,33 @@ async def test_probe_while_available_never_runs_a_pass():
     await manager.async_probe()
 
     assert calls == []
+
+
+# --- TK-194: identity state gates the probe ----------------------------------
+
+
+@pytest.mark.parametrize("state", ["no_consent", "refused"])
+async def test_no_probe_without_consent_or_after_a_refusal(state):
+    """Nothing reaches the cloud, not even the probe, in these two states."""
+    manager, calls, (coordinator, _i, _l) = build_manager(available=True)
+    coordinator.identity_state = state
+    manager._was_available = False
+
+    for _ in range(5):
+        await manager.async_probe()
+
+    assert coordinator.supabase_client.pings == 0
+    assert calls == []
+
+
+async def test_pending_identity_runs_a_pass_without_an_edge():
+    """Auth unreachable at startup, cloud already up: the probe still recovers."""
+    manager, calls, (coordinator, _i, _l) = build_manager(available=True)
+    coordinator.pending = True
+
+    await manager.async_probe()
+
+    assert calls == ["identity", "apps", "insights", "replay"]
 
 
 # --- AC 1: one ordered recovery pass per edge -------------------------------
@@ -476,7 +509,8 @@ def build_sensor_coordinator(status=None):
     coordinator.sync_count = 1
     coordinator.last_sync_time = "2026-01-01T00:00:00+00:00"
     coordinator.instance_id = "instance-1"
-    coordinator.supabase_url = "https://test.supabase.co"
+    coordinator.identity_state = "ok"
+    coordinator.identity_reason = None
     coordinator.app_storage.get_apps.return_value = []
     coordinator.app_storage.get_activities.return_value = []
     if status is None:
@@ -553,6 +587,20 @@ def test_sensor_error_when_recovery_incomplete(sensor_entry):
     assert sensor._attr_icon == "mdi:cloud-alert"
 
 
+@pytest.mark.parametrize("identity", ["refused", "no_consent"])
+def test_sensor_error_when_identity_refused_or_no_consent(sensor_entry, identity):
+    """A refused identity or a missing consent reads `error`, never an outage."""
+    coordinator = build_sensor_coordinator(None)
+    coordinator.identity_state = identity
+    coordinator.identity_reason = "captcha_failed" if identity == "refused" else None
+    sensor = LinusBrainCloudHealthSensor(coordinator, sensor_entry)
+
+    assert sensor._attr_native_value == "error"
+    attributes = sensor._attr_extra_state_attributes
+    assert attributes["identity"] == identity
+    assert attributes["identity_reason"] == coordinator.identity_reason
+
+
 def test_sensor_falls_back_to_counters_without_manager(sensor_entry):
     """AC 4: with no manager attached, the legacy heuristic still applies."""
     coordinator = build_sensor_coordinator(None)
@@ -566,7 +614,8 @@ def test_sensor_falls_back_to_counters_without_manager(sensor_entry):
     assert attributes["total_syncs"] == 1
     assert attributes["total_errors"] == 0
     assert attributes["instance_id"] == "instance-1"
-    assert attributes["supabase_url"] == "https://test.supabase.co"
+    # The cloud address is fixed by the integration: no longer an attribute
+    assert "supabase_url" not in attributes
     assert attributes["last_successful_sync"] == "2026-01-01T00:00:00+00:00"
     # ...and the new keys are present with neutral values.
     assert attributes["is_degraded"] is False
@@ -666,6 +715,13 @@ class TestRealClientProbe:
             return_value=session,
         ):
             client = SupabaseClient(MagicMock(), "https://demo.supabase.co", "key")
+        # A held anonymous session: the probe is then the light ha_instances GET
+        client._session = {
+            "access_token": "access-1",
+            "refresh_token": "refresh-1",
+            "expires_at": T0.timestamp() + 10 * 86400,
+            "user_id": "user-1",
+        }
 
         calls: list = []
         coordinator = FakeCoordinator(calls)
