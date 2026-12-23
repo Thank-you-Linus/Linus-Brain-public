@@ -38,9 +38,9 @@ In brackets, the name of the Home Assistant entity concerned.
   however long after, and the area has not been empty in between, your lamps were lighting the
   sensor: the lights come back on and stay on until the area is empty. A bright reading means the
   turn-off was right, but only from 2 minutes after it: before that, your lamps may still be going
-  out (decided on 9 November 2026). While the area is in the occupied activity (after 5 minutes of
-  movement by default), brightness does not turn the lights off: they turn off when the area
-  empties. With the "Use Sun Elevation" option (on by default), an area is also dark when the sun is
+  out (decided on 9 November 2026). This also holds once the area is in the occupied activity
+  (after 5 minutes of movement by default): someone who stays in the room does not keep the lights
+  on in daylight (decided on 22 December 2026). With the "Use Sun Elevation" option (on by default), an area is also dark when the sun is
   less than 3° above the horizon, whatever the light level. An area without an illuminance sensor
   depends on the sun alone: if the option is off, it is never considered dark; the sun can turn its
   lights on, never off: only an empty area does. The entity shows the threshold applied: your

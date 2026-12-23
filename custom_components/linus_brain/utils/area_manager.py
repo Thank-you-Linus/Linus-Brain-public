@@ -33,6 +33,7 @@ from homeassistant.helpers import area_registry, device_registry, entity_registr
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
 
+    from ..utils.app_storage import AppStorage
     from ..utils.insights_manager import InsightsManager
 
 from ..const import (
@@ -44,9 +45,11 @@ from ..const import (
     DEFAULT_DARK_THRESHOLD_SUN_ELEVATION,
     DEFAULT_PRESENCE_DETECTION_CONFIG,
     DOMAIN,
+    ENVIRONMENTAL_EXIT_DELAY_SECONDS,
     MONITORED_DOMAINS,
     PRESENCE_DETECTION_DOMAINS,
 )
+from . import lighting_settings
 from .state_validator import is_state_valid
 
 # Type alias for JSON-like dictionaries (API payloads, etc.)
@@ -201,6 +204,7 @@ class AreaManager:
         hass: HomeAssistant,
         insights_manager: "InsightsManager | None" = None,
         config_entry: "ConfigEntry | None" = None,
+        app_storage: "AppStorage | None" = None,
     ) -> None:
         """
         Initialize the area manager.
@@ -209,17 +213,32 @@ class AreaManager:
             hass: Home Assistant instance
             insights_manager: Optional InsightsManager for cloud insights (shared values)
             config_entry: Optional config entry for user preferences
+            app_storage: Optional app storage: the automatic lighting app gives the
+                brightness margin and the exit delay (issue #50); without it, the
+                defaults of const.py apply
         """
         self.hass = hass
         self._entity_registry = entity_registry.async_get(hass)
         self._area_registry = area_registry.async_get(hass)
         self._insights_manager = insights_manager
         self._config_entry = config_entry
+        self._app_storage = app_storage
         # Memory of the dark state per area (illuminance only), so that the lamps' own
         # light cannot flip it back and forth: see _illuminance_is_dark
         self._lux_dark: dict[str, bool] = {}
         # Areas where brightness no longer turns the lights off until the area is empty
         self._bright_off_suspended: set[str] = set()
+
+    def _autolight_app(self) -> dict[str, Any] | None:
+        """The automatic lighting app as stored (cloud, cache or fallback), if any.
+
+        Read through get_apps, not get_app: no injection nor error log while the
+        storage is still empty (the defaults apply then).
+        """
+        if self._app_storage is None:
+            return None
+        app = self._app_storage.get_apps().get(lighting_settings.AUTOLIGHT_APP_ID)
+        return app if isinstance(app, dict) else None
 
     def suspend_bright_off(self, area_id: str) -> None:
         """Stop brightness from turning the lights off until the area is empty."""
@@ -1046,11 +1065,14 @@ class AreaManager:
         - is_dark: True if the area is dark by illuminance OR sun < 3 degrees (sun
           only with the sun elevation option). By illuminance it is dark below the
           darkness threshold (option, default 20 lx). While a light of the area is
-          on, it is bright again only above that threshold + BRIGHT_MARGIN_LUX and
-          keeps its previous state in between; with every light off, the single
+          on, it is bright again only above that threshold + the brightness margin
+          (the automatic lighting app's bright_margin_lux, default BRIGHT_MARGIN_LUX)
+          and keeps its previous state in between; with every light off, the single
           threshold decides
         - dark_threshold, bright_threshold: the two limits actually applied (the
           same value when every light is off)
+        - exit_delay_seconds: the delay before brightness turns the lights off, as
+          the automatic lighting app gives it (default ENVIRONMENTAL_EXIT_DELAY_SECONDS)
         - bright_off_suspended: brightness no longer turns the lights off
 
         The darkness threshold comes from get_dark_threshold.
@@ -1092,12 +1114,19 @@ class AreaManager:
         )
 
         dark_threshold = self.get_dark_threshold(area_id, instance_id)
+        autolight_app = self._autolight_app()
+        bright_margin = lighting_settings.bright_margin_lux(
+            autolight_app, BRIGHT_MARGIN_LUX
+        )
+        exit_delay = lighting_settings.exit_delay_seconds(
+            autolight_app, ENVIRONMENTAL_EXIT_DELAY_SECONDS
+        )
 
         # The dead band applies only while a lamp of the area can light the
         # sensor (decision of 2026-11-09); with every light off, one threshold
         lamps_on = illuminance is not None and self.area_light_is_on(area_id)
         bright_threshold = (
-            dark_threshold + BRIGHT_MARGIN_LUX if lamps_on else dark_threshold
+            dark_threshold + bright_margin if lamps_on else dark_threshold
         )
         lux_dark = (
             self._illuminance_is_dark(
@@ -1131,6 +1160,7 @@ class AreaManager:
             "is_dark": is_dark,
             "dark_threshold": dark_threshold,
             "bright_threshold": bright_threshold,
+            "exit_delay_seconds": exit_delay,
             "bright_off_suspended": area_id in self._bright_off_suspended,
         }
 

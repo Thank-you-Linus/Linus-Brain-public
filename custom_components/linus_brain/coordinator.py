@@ -128,16 +128,19 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
         )
         self.identity_reason: str | None = None
 
+        # Initialize app storage (must be before activity_tracker, and before the
+        # area manager, which reads the automatic lighting app's brightness margin)
+        self.app_storage = AppStorage(hass)
+
         # Initialize managers
-        self.area_manager = AreaManager(hass, config_entry=config_entry)
+        self.area_manager = AreaManager(
+            hass, config_entry=config_entry, app_storage=self.app_storage
+        )
         self.supabase_client = SupabaseClient(
             hass,
             cloud_enabled=cloud_enabled,
             on_session_change=self._instance_store.async_save_session,
         )
-
-        # Initialize app storage (must be before activity_tracker)
-        self.app_storage = AppStorage(hass)
 
         # Initialize feature flag manager
         self.feature_flag_manager = FeatureFlagManager()

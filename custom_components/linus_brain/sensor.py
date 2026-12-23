@@ -614,6 +614,8 @@ class LinusAreaContextSensor(CoordinatorEntity, SensorEntity):
             # stopped turning the lights off until the area is empty
             "dark_threshold": area_state.get("dark_threshold"),
             "bright_threshold": area_state.get("bright_threshold"),
+            # Delay before brightness turns the lights off (issue #50: from the cloud)
+            "exit_delay_seconds": area_state.get("exit_delay_seconds"),
             "bright_off_suspended": area_state.get("bright_off_suspended", False),
             # Presence detection (backward compatibility - prefer binary_sensor for new templates)
             "active_presence_entities": active_presence_entities,

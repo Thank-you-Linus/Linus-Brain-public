@@ -1320,6 +1320,15 @@ class TestEnterExitCooldownSeparation:
             assert call_kwargs.get("current_activity") == "occupied"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("app_settings", "expected_delay"),
+        [
+            pytest.param({}, 300, id="app-without-delay-default"),
+            pytest.param({"exit_delay_seconds": None}, 300, id="null-default"),
+            pytest.param({"exit_delay_seconds": 120}, 120, id="cloud-delay-applied"),
+            pytest.param({"exit_delay_seconds": 30}, 300, id="under-60s-default"),
+        ],
+    )
     async def test_exit_action_timeout_schedules_correctly(
         self,
         rule_engine,
@@ -1329,13 +1338,18 @@ class TestEnterExitCooldownSeparation:
         autolight_app_with_exit,
         mock_app_storage,
         monkeypatch,
+        app_settings,
+        expected_delay,
     ):
         """
-        Exit actions wait the fixed exit delay, 5 minutes, not the activity timeout.
+        Exit actions wait the app's exit delay (5 minutes by default), not the
+        activity timeout.
 
         Updated for issue #4: the delay used to be the activity's timeout, so a
         short one (1 s for movement) meant almost no delay. It is now
         ENVIRONMENTAL_EXIT_DELAY_SECONDS, whatever the activity's timeout (1 s here).
+        Updated for issue #50: the app's exit_delay_seconds replaces it when
+        usable (at least 60 s); missing, None or under 60 s, the default applies.
         """
         # The production delay, instead of the 0 s of the no_exit_delay fixture
         assert ENVIRONMENTAL_EXIT_DELAY_SECONDS == 300
@@ -1345,8 +1359,10 @@ class TestEnterExitCooldownSeparation:
             ENVIRONMENTAL_EXIT_DELAY_SECONDS,
         )
 
-        # Use app with on_exit actions
-        mock_app_storage.get_app = MagicMock(return_value=autolight_app_with_exit)
+        # Use app with on_exit actions, and the app-level delay of the case
+        mock_app_storage.get_app = MagicMock(
+            return_value={**autolight_app_with_exit, **app_settings}
+        )
 
         # Setup activity tracker with a short timeout, which the exit ignores
         mock_activity_tracker.get_activity = MagicMock(return_value="movement")
@@ -1396,8 +1412,8 @@ class TestEnterExitCooldownSeparation:
         # Verify timeout task was created, with the fixed delay
         assert "salon" in rule_engine._exit_timeout_tasks
         assert not rule_engine._exit_timeout_tasks["salon"].done()
-        assert rule_engine._exit_timeout_metadata["salon"]["duration"] == 300
-        assert rule_engine.get_exit_timeout_remaining("salon") > 290
+        assert rule_engine._exit_timeout_metadata["salon"]["duration"] == expected_delay
+        assert rule_engine.get_exit_timeout_remaining("salon") > expected_delay - 10
 
         rule_engine._cancel_exit_action_timeout("salon")
 

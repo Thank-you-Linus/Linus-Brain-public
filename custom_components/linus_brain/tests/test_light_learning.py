@@ -33,9 +33,7 @@ def mock_coordinator():
     coordinator.supabase_client = MagicMock()
     coordinator.supabase_client.send_light_action = AsyncMock(return_value=True)
     coordinator.activity_tracker = MagicMock()
-    coordinator.activity_tracker.async_evaluate_activity = AsyncMock(
-        return_value="presence"
-    )
+    coordinator.activity_tracker.get_activity = MagicMock(return_value="presence")
     coordinator.activity_tracker.get_activity_duration = MagicMock(return_value=30.0)
     return coordinator
 

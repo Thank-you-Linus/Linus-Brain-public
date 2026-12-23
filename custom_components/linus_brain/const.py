@@ -94,12 +94,15 @@ DEFAULT_DARK_THRESHOLD_SUN_ELEVATION = (
     3  # Default sun elevation (degrees) below which area is considered dark
 )
 # Dead band of the dark state: an area that is dark becomes bright only above
-# dark threshold + this margin (an internal constant, not an option). Between the two limits
-# the state does not change, so the lamps' own light cannot flip it back and forth.
+# dark threshold + this margin (not an option). Between the two limits the state does
+# not change, so the lamps' own light cannot flip it back and forth.
 # Only while a light of the area is on (decision of 2026-11-09): with every light off,
 # the dark threshold alone decides.
+# Default of the automatic lighting app's bright_margin_lux (issue #50: the cloud
+# carries it, see utils/lighting_settings.py; at least 0)
 BRIGHT_MARGIN_LUX = 130.0
-# Fixed delay before brightness turns the lights off, whatever the activity's timeout
+# Delay before brightness turns the lights off, whatever the activity's timeout.
+# Default of the automatic lighting app's exit_delay_seconds (issue #50, at least 60 s)
 ENVIRONMENTAL_EXIT_DELAY_SECONDS = 300
 # After a brightness turn-off call ends, a BRIGHT reading in this time does not judge
 # the turn-off: lamps that fade out, a group whose bulbs report one by one, a sensor
@@ -107,7 +110,7 @@ ENVIRONMENTAL_EXIT_DELAY_SECONDS = 300
 # time, until the area is empty (decision of 2026-11-09)
 BRIGHT_OFF_SETTLE_SECONDS = 120
 # Default minimum delay (seconds) between two turn-ons caused by darkness (option
-# environmental_check_interval); turning off for brightness waits the fixed delay above
+# environmental_check_interval); turning off for brightness waits the app's exit delay instead
 DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL = 30
 
 # Cloud recovery (degraded mode -> nominal mode)
@@ -238,6 +241,9 @@ DEFAULT_AUTOLIGHT_APP = {
     "required_domains": ["light"],
     "recommended_sensors": ["motion", "illuminance"],
     "created_by": "system",
+    # App-level lighting settings (issue #50, step 1), read by utils/lighting_settings.py
+    "bright_margin_lux": BRIGHT_MARGIN_LUX,
+    "exit_delay_seconds": ENVIRONMENTAL_EXIT_DELAY_SECONDS,
     "activity_actions": {
         "movement": {
             "activity_id": "movement",
@@ -268,6 +274,41 @@ DEFAULT_AUTOLIGHT_APP = {
             ],
             "logic": "and",
             "description": "Turn on lights at full brightness when movement detected AND area is dark",
+        },
+        # Same as movement, as in the cloud app (migration
+        # 2025-11-16_step2_add_occupied_and_update_activities.sql): an area turns
+        # occupied after 5 minutes of presence, and brightness must still be able
+        # to turn its lights off, and the self-correction to turn them back on
+        # (issue #46, decided by Julien on 2026-12-22)
+        "occupied": {
+            "activity_id": "occupied",
+            "conditions": [
+                {
+                    "condition": "area_state",
+                    "area_id": "current",
+                    "attribute": "is_dark",
+                    "description": "Area is dark (lux < darkness threshold (option, default 20 lx) OR sun < 3°)",
+                }
+            ],
+            "actions": [
+                {
+                    "service": "light.turn_on",
+                    "domain": "light",
+                    "area": "current",
+                    "data": {"brightness_pct": 100},
+                    "description": "Turn on lights at full brightness",
+                }
+            ],
+            "on_exit": [
+                {
+                    "service": "light.turn_off",
+                    "domain": "light",
+                    "area": "current",
+                    "description": "Turn off lights when area becomes bright",
+                }
+            ],
+            "logic": "and",
+            "description": "Turn on lights at full brightness when occupied AND area is dark; turn off when area becomes bright",
         },
         "inactive": {
             "activity_id": "inactive",

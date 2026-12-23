@@ -18,6 +18,7 @@ de « misunderstanding » (const.py comme repli d'execution).
 """
 
 import asyncio
+import copy
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -691,3 +692,260 @@ class TestAppStorageDefensiveFallbacks:
         assert movement is not None
         assert inactive is not None
         assert empty is not None
+
+
+# The automatic_lighting app of const.py as shipped in v0.4.0 and 0.5.0, frozen
+# (git show 0.5.0:custom_components/linus_brain/const.py): a cache filled from it
+# must gain occupied (#46), whatever later edits do to DEFAULT_AUTOLIGHT_APP.
+AUTOLIGHT_APP_0_5_0 = {
+    "app_id": "automatic_lighting",
+    "app_name": "Automatic Lighting",
+    "description": "Turn lights on when movement detected in dark conditions, turn off when empty",
+    "required_domains": ["light"],
+    "recommended_sensors": ["motion", "illuminance"],
+    "created_by": "system",
+    "activity_actions": {
+        "movement": {
+            "activity_id": "movement",
+            "conditions": [
+                {
+                    "condition": "area_state",
+                    "area_id": "current",
+                    "attribute": "is_dark",
+                    "description": "Area is dark (lux < 20 OR sun < 3°)",
+                }
+            ],
+            "actions": [
+                {
+                    "service": "light.turn_on",
+                    "domain": "light",
+                    "area": "current",
+                    "data": {"brightness_pct": 100},
+                    "description": "Turn on lights at full brightness",
+                }
+            ],
+            "on_exit": [
+                {
+                    "service": "light.turn_off",
+                    "domain": "light",
+                    "area": "current",
+                    "description": "Turn off lights when conditions no longer met",
+                }
+            ],
+            "logic": "and",
+            "description": "Turn on lights at full brightness when movement detected AND area is dark",
+        },
+        "inactive": {
+            "activity_id": "inactive",
+            "conditions": [
+                {
+                    "condition": "area_state",
+                    "area_id": "current",
+                    "attribute": "is_dark",
+                    "description": "Area is dark (lux < 20 OR sun < 3°)",
+                }
+            ],
+            "actions": [
+                {
+                    "service": "light.turn_on",
+                    "domain": "light",
+                    "area": "current",
+                    "filter_entities_by_state": "on",
+                    "data": {"brightness_step_pct": -10},
+                    "description": "Dim lights by 10% (only lights that are ON)",
+                }
+            ],
+            "on_exit": [
+                {
+                    "service": "light.turn_off",
+                    "domain": "light",
+                    "area": "current",
+                    "description": "Turn off lights when conditions no longer met",
+                }
+            ],
+            "logic": "and",
+            "description": "Dim lights by 10% when area becomes inactive (only affects lights that are ON)",
+        },
+        "empty": {
+            "activity_id": "empty",
+            "conditions": [],
+            "actions": [
+                {
+                    "service": "light.turn_off",
+                    "domain": "light",
+                    "area": "current",
+                    "description": "Turn off lights",
+                }
+            ],
+            "logic": "and",
+            "description": "Turn off lights when area is empty",
+        },
+    },
+}
+
+
+class TestCachedAutolightGetsOccupied:
+    """Issue #46: a cache filled from const.py before the fix gains occupied."""
+
+    @staticmethod
+    def _write_cache(temp_storage_dir, app):
+        with open(temp_storage_dir / STORAGE_KEY, "w") as f:
+            json.dump(
+                {
+                    "version": STORAGE_VERSION,
+                    "activities": DEFAULT_ACTIVITY_TYPES,
+                    "apps": {"automatic_lighting": app},
+                    "assignments": {},
+                    "synced_at": None,
+                    "is_fallback": True,
+                },
+                f,
+            )
+
+    @staticmethod
+    def _app_before_46():
+        app = copy.deepcopy(DEFAULT_AUTOLIGHT_APP)
+        del app["activity_actions"]["occupied"]
+        return app
+
+    @pytest.mark.parametrize(
+        "cloud_app",
+        [
+            pytest.param(None, id="cloud-unavailable"),
+            pytest.param({}, id="cloud-empty"),
+        ],
+    )
+    async def test_old_cache_gains_the_default_occupied_entry(
+        self, app_storage, mock_supabase, temp_storage_dir, cloud_app
+    ):
+        """Cloud unreachable or empty: the cached app now turns off in occupied."""
+        self._write_cache(temp_storage_dir, self._app_before_46())
+        mock_supabase.fetch_app_with_actions = AsyncMock(return_value=cloud_app)
+        if cloud_app is None:
+            mock_supabase.fetch_activity_types = AsyncMock(return_value=None)
+
+        await app_storage.async_initialize(mock_supabase, "test-instance", ["kitchen"])
+
+        actions = app_storage.get_app("automatic_lighting")["activity_actions"]
+        assert (
+            actions["occupied"] == DEFAULT_AUTOLIGHT_APP["activity_actions"]["occupied"]
+        )
+        assert actions["movement"] == (
+            DEFAULT_AUTOLIGHT_APP["activity_actions"]["movement"]
+        )
+
+    async def test_cache_of_release_0_5_0_gains_occupied(
+        self, app_storage, temp_storage_dir
+    ):
+        """The default shipped in 0.5.0 (other descriptions) is migrated too."""
+        self._write_cache(temp_storage_dir, AUTOLIGHT_APP_0_5_0)
+
+        await app_storage.async_load()
+
+        app = app_storage.get_app("automatic_lighting")
+        assert (
+            app["activity_actions"]["occupied"]
+            == DEFAULT_AUTOLIGHT_APP["activity_actions"]["occupied"]
+        )
+        del app["activity_actions"]["occupied"]
+        assert app == AUTOLIGHT_APP_0_5_0
+
+    async def test_existing_occupied_entry_is_kept(self, app_storage, temp_storage_dir):
+        """An occupied entry already cached (the cloud's, or a custom one) stays."""
+        app = self._app_before_46()
+        custom = {"activity_id": "occupied", "conditions": [], "actions": []}
+        app["activity_actions"]["occupied"] = custom
+        self._write_cache(temp_storage_dir, app)
+
+        await app_storage.async_load()
+
+        assert (
+            app_storage.get_app("automatic_lighting")["activity_actions"]["occupied"]
+            == custom
+        )
+
+    @staticmethod
+    def _cloud_app_without_occupied():
+        """A cloud app, sparse on purpose: no occupied rule, its own movement."""
+        app = TestCachedAutolightGetsOccupied._app_before_46()
+        app["activity_actions"]["movement"]["actions"][0]["data"] = {
+            "brightness_pct": 40
+        }
+        return app
+
+    async def test_cloud_app_without_occupied_is_left_alone_at_load(
+        self, app_storage, temp_storage_dir
+    ):
+        """A cached app that is not the former const.py default never changes."""
+        app = self._cloud_app_without_occupied()
+        self._write_cache(temp_storage_dir, app)
+
+        await app_storage.async_load()
+
+        assert app_storage.get_app("automatic_lighting") == app
+
+    @staticmethod
+    def _with_created_at(app):
+        app["created_at"] = "2025-10-26T12:00:00Z"
+        return app
+
+    @staticmethod
+    def _with_on_exit_none(app):
+        app["activity_actions"]["empty"]["on_exit"] = None
+        return app
+
+    @staticmethod
+    def _cloud_shaped(app):
+        """As fetch_app_with_actions returns it: created_at, on_exit everywhere."""
+        app["created_at"] = "2025-10-26T12:00:00Z"
+        app["activity_actions"]["empty"]["on_exit"] = None
+        for action in app["activity_actions"].values():
+            action["description"] = "Cloud description"
+        return app
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            pytest.param("_with_created_at", id="created-at"),
+            pytest.param("_with_on_exit_none", id="empty-on-exit-none"),
+            pytest.param("_cloud_shaped", id="cloud-shaped"),
+        ],
+    )
+    async def test_cloud_marks_keep_the_cached_app_unchanged(
+        self, app_storage, temp_storage_dir, shape
+    ):
+        """Same rules as the former default, but a cloud key: never migrated."""
+        app = getattr(self, shape)(self._app_before_46())
+        self._write_cache(temp_storage_dir, app)
+
+        await app_storage.async_load()
+
+        assert app_storage.get_app("automatic_lighting") == app
+
+    async def test_cloud_app_without_occupied_is_left_alone_after_failed_sync(
+        self, app_storage, mock_supabase, temp_storage_dir
+    ):
+        """Cloud error after the load: the cached cloud app stays strictly as is."""
+        app = self._cloud_app_without_occupied()
+        self._write_cache(temp_storage_dir, app)
+        mock_supabase.fetch_activity_types = AsyncMock(
+            side_effect=RuntimeError("cloud down")
+        )
+        mock_supabase.fetch_app_with_actions = AsyncMock(
+            side_effect=RuntimeError("cloud down")
+        )
+
+        await app_storage.async_initialize(mock_supabase, "test-instance", ["kitchen"])
+
+        assert app_storage.get_app("automatic_lighting") == app
+
+    async def test_added_entry_is_a_copy(self, app_storage, temp_storage_dir):
+        """Changing the cached entry never changes DEFAULT_AUTOLIGHT_APP."""
+        self._write_cache(temp_storage_dir, self._app_before_46())
+
+        await app_storage.async_load()
+        app_storage.get_app("automatic_lighting")["activity_actions"]["occupied"][
+            "logic"
+        ] = "or"
+
+        assert DEFAULT_AUTOLIGHT_APP["activity_actions"]["occupied"]["logic"] == "and"

@@ -11,6 +11,7 @@ Tests the area management logic including:
 
 import asyncio
 import copy
+import logging
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
@@ -29,6 +30,7 @@ from ..const import (
 )
 from ..sensor import LinusAreaContextSensor, LinusInsightSensor
 from ..utils import rule_engine as rule_engine_module
+from ..utils.app_storage import AppStorage
 from ..utils.area_manager import AreaManager
 from ..utils.condition_evaluator import ConditionEvaluator
 from ..utils.entity_resolver import EntityResolver
@@ -636,6 +638,18 @@ class TestDarknessDecisionMatchesPromise:
         insights.get_insight.assert_not_called()
 
 
+def _default_app_with_patched_delay():
+    """A copy of DEFAULT_AUTOLIGHT_APP whose exit delay is the module constant.
+
+    The engine scenarios patch ENVIRONMENTAL_EXIT_DELAY_SECONDS (no_exit_delay,
+    DELAY); the default app's exit_delay_seconds (issue #50) would win over it.
+    Any scenario that serves its own app starts from this copy.
+    """
+    app = copy.deepcopy(DEFAULT_AUTOLIGHT_APP)
+    app.pop("exit_delay_seconds", None)
+    return app
+
+
 def _read(area_manager, hass, lux, *, threshold=20, area_id="living_room", light="on"):
     """Configure one illuminance reading (sun ignored) and return the state.
 
@@ -837,6 +851,136 @@ class TestBrightOffSuspension:
         assert not area_manager.is_bright_off_suspended("living_room")
 
 
+class TestLightingSettingsFromTheApp:
+    """The margin and the exit delay come from the automatic lighting app (issue #50).
+
+    Cloud, then cache, then DEFAULT_AUTOLIGHT_APP: all reach the area manager as
+    the stored app. Without a usable value, today's 130 lx and 300 s apply.
+    """
+
+    @staticmethod
+    def _with_app(area_manager, app):
+        storage = MagicMock()
+        storage.get_apps = MagicMock(
+            return_value={} if app is None else {"automatic_lighting": app}
+        )
+        storage.get_app = MagicMock(side_effect=AssertionError("get_app injects"))
+        area_manager._app_storage = storage
+        return storage
+
+    def test_without_app_storage_today_values(self, area_manager, hass):
+        area_manager._app_storage = None
+        result = _read(area_manager, hass, 10)
+
+        assert result["bright_threshold"] == 150
+        assert result["exit_delay_seconds"] == 300
+
+    def test_cloud_values_are_applied(self, area_manager, hass, caplog):
+        """A margin of 50 lx: bright above 70 lx with lights on; delay 120 s."""
+        self._with_app(
+            area_manager,
+            {
+                "app_id": "automatic_lighting",
+                "bright_margin_lux": 50,
+                "exit_delay_seconds": 120,
+            },
+        )
+
+        result = _read(area_manager, hass, 10)
+        assert result["bright_threshold"] == 70
+        assert result["exit_delay_seconds"] == 120
+        assert _read(area_manager, hass, 70)["is_dark"] is True
+        assert _read(area_manager, hass, 71)["is_dark"] is False
+        # Lights off: the dark threshold alone decides, whatever the margin
+        assert _read(area_manager, hass, 30, light="off")["bright_threshold"] == 20
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.parametrize(
+        "app",
+        [
+            pytest.param({"app_id": "automatic_lighting"}, id="cache-from-before"),
+            pytest.param(None, id="storage-still-empty"),
+        ],
+    )
+    def test_missing_values_give_today_values(self, area_manager, hass, app, caplog):
+        storage = self._with_app(area_manager, app)
+
+        result = _read(area_manager, hass, 10)
+
+        assert result["bright_threshold"] == 150
+        assert result["exit_delay_seconds"] == 300
+        storage.get_app.assert_not_called()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_out_of_bounds_values_give_today_values(self, area_manager, hass, caplog):
+        """A margin of -10 lx and a delay of 30 s: defaults and a warning each."""
+        self._with_app(
+            area_manager,
+            {
+                "app_id": "automatic_lighting",
+                "bright_margin_lux": -10,
+                "exit_delay_seconds": 30,
+            },
+        )
+
+        result = _read(area_manager, hass, 10)
+
+        assert result["bright_threshold"] == 150
+        assert result["exit_delay_seconds"] == 300
+        messages = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert any("bright_margin_lux=-10" in m for m in messages)
+        assert any("exit_delay_seconds=30" in m for m in messages)
+
+    @pytest.mark.parametrize(
+        "outage",
+        [
+            pytest.param({"return_value": None}, id="cloud-unavailable"),
+            pytest.param({"side_effect": TimeoutError("cloud down")}, id="cloud-error"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_cached_values_survive_an_outage_and_a_restart(
+        self, area_manager, hass, tmp_path, outage
+    ):
+        """Real AppStorage: values received from the cloud stay applied in an outage.
+
+        Sync 50 lx / 120 s, then a sync that fails, then a restart that reloads
+        the cache from disk during the outage: the area keeps 50 lx / 120 s.
+        """
+        storage_hass = MagicMock()
+
+        async def executor_job(func, *args):
+            return func(*args)
+
+        storage_hass.async_add_executor_job = executor_job
+        cloud = MagicMock()
+        cloud.fetch_activity_types = AsyncMock(return_value={})
+        cloud.fetch_app_with_actions = AsyncMock(
+            return_value={
+                **copy.deepcopy(DEFAULT_AUTOLIGHT_APP),
+                "bright_margin_lux": 50,
+                "exit_delay_seconds": 120,
+            }
+        )
+        storage = AppStorage(storage_hass, tmp_path)
+        assert await storage.async_sync_from_cloud(cloud, "instance-1", ["living_room"])
+
+        cloud.fetch_app_with_actions = AsyncMock(**outage)
+        assert not await storage.async_sync_from_cloud(
+            cloud, "instance-1", ["living_room"]
+        )
+
+        restarted = AppStorage(storage_hass, tmp_path)
+        await restarted.async_load()
+        area_manager._app_storage = restarted
+
+        result = _read(area_manager, hass, 10)
+        assert result["bright_threshold"] == 70
+        assert result["exit_delay_seconds"] == 120
+
+
 class TestActivitySensorDarkStateAttributes:
     """The activity sensor shows the applied limits and the suspension (issue #4)."""
 
@@ -872,6 +1016,7 @@ class TestActivitySensorDarkStateAttributes:
         attributes = sensor.extra_state_attributes
         assert attributes["dark_threshold"] == 50
         assert attributes["bright_threshold"] == 180
+        assert attributes["exit_delay_seconds"] == 300
         assert attributes["bright_off_suspended"] is False
 
         area_manager.suspend_bright_off("living_room")
@@ -1058,7 +1203,7 @@ def make_engine(area_manager, hass, monkeypatch):
                 }
             }
         )
-        storage.get_app = MagicMock(return_value=copy.deepcopy(DEFAULT_AUTOLIGHT_APP))
+        storage.get_app = MagicMock(return_value=_default_app_with_patched_delay())
         storage._data = {}
         engines.append(RuleEngine(hass, "entry-1", tracker, storage, area_manager))
         return engines[-1]
@@ -1431,7 +1576,7 @@ class TestExitChecksAgainAtExpiry:
     @pytest.mark.parametrize(
         ("activity", "calls"),
         [
-            pytest.param("occupied", [], id="occupied-no-exit"),
+            pytest.param("occupied", ["light.turn_off"], id="occupied-has-exit"),
             pytest.param("inactive", ["light.turn_off"], id="inactive-has-exit"),
         ],
     )
@@ -1440,9 +1585,11 @@ class TestExitChecksAgainAtExpiry:
     ):
         """Scheduled in movement, due in another activity: that one decides.
 
-        The default app has no occupied actions: a turn-off there leaves the
-        room dark, since no turn-on for darkness exists in occupied to correct
-        it. Inactive has its own exit, so the lights go off.
+        The default app has an exit in occupied (issue #46, decided on
+        2026-12-22) and in inactive, so the lights go off. An area turns
+        occupied after 300 s of presence, the length of the exit delay itself:
+        without that exit, the turn-off was dropped and the lights stayed on in
+        daylight until the area emptied.
         """
         engine = make_engine("living_room")
         room = _Room(area_manager, hass, lux=1)
@@ -1484,11 +1631,19 @@ class TestExitChecksAgainAtExpiry:
 
         assert room.calls == ["light.turn_off"]
 
-    async def test_occupied_room_stays_lit_after_a_dropped_exit(
+    async def test_activity_without_exit_at_expiry_drops_the_turn_off(
         self, make_engine, area_manager, hass
     ):
-        """Movement, bright, then occupied: lights kept on, nothing to correct."""
+        """A custom app with nothing for occupied: the turn-off is still dropped.
+
+        The guard of _exit_verdict stays for such an app (the default app before
+        issue #46): a turn-off there would leave the room dark, since no turn-on
+        for darkness exists in that activity to correct it.
+        """
         engine = make_engine("living_room")
+        app = _default_app_with_patched_delay()
+        del app["activity_actions"]["occupied"]
+        engine.app_storage.get_app.return_value = app
         room = _Room(area_manager, hass, lux=1)
         await engine.async_initialize()
 
@@ -1503,6 +1658,183 @@ class TestExitChecksAgainAtExpiry:
         assert engine._bright_off_pending == {}
         assert not area_manager.is_bright_off_suspended("living_room")
         assert engine._self_correction_due == set()
+
+    async def test_turn_off_due_in_occupied_then_dark_turns_back_on(
+        self, make_engine, area_manager, hass
+    ):
+        """Movement, bright, occupied at expiry: off; then dark: back on, once.
+
+        The lamps were lighting the sensor: the self-correction turns the lights
+        back on in occupied too, and brightness no longer turns them off until
+        the area is empty, whatever the lamps add.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        room.publish(engine, lux=200)  # during movement: exit scheduled
+        await asyncio.sleep(0.1)
+        engine.activity_tracker.get_activity.return_value = "occupied"
+        await asyncio.sleep(0.6)  # due in occupied
+        assert room.calls == ["light.turn_off"]
+
+        await room.reading(engine, lux=1)
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert area_manager.is_bright_off_suspended("living_room")
+
+        for lux in (100, 400, 900):
+            room.publish(engine, lux=lux)
+            await asyncio.sleep(0.6)
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert engine._exit_timeout_tasks == {}
+
+
+class TestOccupiedBrightness:
+    """Issue #46: brightness turns the lights off in occupied too.
+
+    An area turns occupied after 5 minutes of presence (mmWave, media). The
+    default app has the same entry for occupied as for movement, like the cloud
+    app (migration 2025-11-16_step2_add_occupied_and_update_activities.sql).
+    Real AreaManager, condition evaluator and ActionExecutor; exit delay and
+    debounce 0, as in TestBrightnessFlapping. The scenarios are those of #47.
+    """
+
+    def test_default_app_occupied_is_movement(self):
+        """Same conditions, turn-on, exit and logic as movement."""
+        actions = DEFAULT_AUTOLIGHT_APP["activity_actions"]
+        movement, occupied = actions["movement"], actions["occupied"]
+
+        def strip(items):
+            return [
+                {k: v for k, v in item.items() if k != "description"} for item in items
+            ]
+
+        assert occupied["activity_id"] == "occupied"
+        for key in ("conditions", "actions", "on_exit"):
+            assert strip(occupied[key]) == strip(movement[key]), key
+        assert occupied["logic"] == movement["logic"]
+
+    @pytest.fixture
+    def occupied_engine(self, make_engine):
+        """An engine whose area has someone in it for more than 5 minutes."""
+
+        def build(area_id: str) -> RuleEngine:
+            engine = make_engine(area_id)
+            engine.activity_tracker.get_activity.return_value = "occupied"
+            engine.activity_tracker.async_evaluate_activity.return_value = "occupied"
+            return engine
+
+        return build
+
+    async def test_bright_occupied_room_turns_off(
+        self, occupied_engine, area_manager, hass
+    ):
+        """Dark, lights on, occupied; daylight above 150 lx: the lights go off.
+
+        Before #46 an occupied area that became bright scheduled no turn-off
+        ("No actions defined"): the lights stayed on until the area emptied.
+        """
+        engine = occupied_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        await room.reading(engine, lux=600)
+
+        assert room.calls == ["light.turn_off"]
+        assert room.light == "off"
+
+    async def test_dark_again_turns_back_on_without_flapping(
+        self, occupied_engine, area_manager, hass
+    ):
+        """Off for brightness, then dark: back on, then stable until empty.
+
+        The lamps push the sensor above 150 lx: one off/on, then brightness no
+        longer turns them off, whatever the lamps add, until the area is empty.
+        """
+        engine = occupied_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        await room.reading(engine, lux=200)
+        assert room.calls == ["light.turn_off"]
+
+        await room.reading(engine, lux=1)
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert area_manager.is_bright_off_suspended("living_room")
+
+        for lux in (100, 400, 60, 900):
+            await room.reading(engine, lux=lux)
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert engine._exit_timeout_tasks == {}
+
+        engine.activity_tracker.get_activity.return_value = "empty"
+        engine.activity_tracker.async_evaluate_activity.return_value = "empty"
+        await engine._async_evaluate_and_execute("living_room")
+        assert not area_manager.is_bright_off_suspended("living_room")
+
+    async def test_lamps_inside_the_band_never_turn_off(
+        self, occupied_engine, area_manager, hass
+    ):
+        """The timeline of #47 in occupied: 64/1/60/1/62 lx, no turn-off at all."""
+        engine = occupied_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        for lux in (64, 1, 60, 1, 62):
+            await room.reading(engine, lux=lux)
+
+        assert room.calls == []
+        assert room.light == "on"
+
+    async def test_entering_occupied_in_the_dark_turns_on(
+        self, make_engine, area_manager, hass, freezer
+    ):
+        """The turn-on side of the entry: like movement, it ignores a manual off.
+
+        Lights turned off by hand during movement, then the area turns occupied
+        in the dark: the lights go back on at 100 %, then again at each presence
+        event past the 30 s cooldown. The cloud app already did this; respecting
+        a manual off or dimming is TK-943 (issues #49 and #43), not #46.
+        """
+        engine = make_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()  # dark, lights on, someone moving
+        room.light = "off"  # turned off by hand
+        room.apply()
+
+        tracker = engine.activity_tracker
+        tracker.get_activity.return_value = "occupied"
+        tracker.async_evaluate_activity.return_value = "occupied"
+        await engine._async_evaluate_and_execute("living_room")
+        assert room.calls == ["light.turn_on"]
+
+        room.light = "off"
+        room.apply()
+        freezer.tick(timedelta(seconds=10))
+        await engine._async_evaluate_and_execute("living_room")  # in cooldown
+        assert room.calls == ["light.turn_on"]
+
+        freezer.tick(timedelta(seconds=25))
+        await engine._async_evaluate_and_execute("living_room")
+        assert room.calls == ["light.turn_on", "light.turn_on"]
+
+    async def test_daylight_stays_off_then_dusk_turns_on(
+        self, occupied_engine, area_manager, hass, freezer
+    ):
+        """Right turn-off: still bright 2 minutes later, dusk turns on, no suspension."""
+        engine = occupied_engine("living_room")
+        room = _Room(area_manager, hass, lux=1)
+        await engine.async_initialize()
+
+        await room.reading(engine, lux=600)
+        freezer.tick(timedelta(seconds=BRIGHT_OFF_SETTLE_SECONDS + 1))
+        await room.reading(engine, lux=90)  # daylight, lights off
+        assert engine._bright_off_pending == {}
+
+        freezer.tick(timedelta(hours=2))
+        await room.reading(engine, lux=5)  # dusk
+        assert room.calls == ["light.turn_off", "light.turn_on"]
+        assert not area_manager.is_bright_off_suspended("living_room")
 
 
 class TestDefaultConfigEndToEnd:

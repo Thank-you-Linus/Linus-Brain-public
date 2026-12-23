@@ -43,6 +43,7 @@ TYPICAL FLOW (Empty Cloud):
 """
 
 import asyncio
+import copy
 import json
 import logging
 from datetime import datetime
@@ -59,6 +60,19 @@ _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 STORAGE_KEY = f"{DOMAIN}.apps"
 CLOUD_SYNC_TIMEOUT = 10
+
+
+def _without_descriptions(value: Any) -> Any:
+    """Return value with every "description" key removed, at any depth."""
+    if isinstance(value, dict):
+        return {
+            key: _without_descriptions(item)
+            for key, item in value.items()
+            if key != "description"
+        }
+    if isinstance(value, list):
+        return [_without_descriptions(item) for item in value]
+    return value
 
 
 class AppStorage:
@@ -139,6 +153,7 @@ class AppStorage:
                 return self._data
 
             self._data = loaded_data
+            self._add_occupied_to_cached_autolight()
 
             _LOGGER.info(
                 f"Loaded from cache: {len(self._data.get('activities', {}))} activities, "
@@ -151,6 +166,47 @@ class AppStorage:
         except Exception as err:
             _LOGGER.error(f"Failed to load from cache: {err}")
             return self._data
+
+    def _add_occupied_to_cached_autolight(self) -> None:
+        """Give the cached former const.py app the occupied entry it lacks (#46).
+
+        A cache filled from const.py before issue #46 has no occupied entry, and
+        nothing refreshes it while the cloud stays unreachable or empty, or the
+        client is disabled: brightness would still not turn the lights off in
+        occupied there. The entry is added only when the cached app is that
+        former default: today's DEFAULT_AUTOLIGHT_APP without occupied, compared
+        without its "description" texts (the only thing that changed in it
+        between v0.4.0, 0.5.0 and 0.5.1-beta) and without bright_margin_lux and
+        exit_delay_seconds on either side (added by issue #50, step 1: no such
+        cache has them, and without them the defaults apply). A cloud app (it carries
+        created_at and an on_exit key on every action), a customised one or one
+        of unknown origin is never changed. Only that one entry is added, as
+        the cloud app has it
+        (migration 2025-11-16_step2_add_occupied_and_update_activities.sql); a
+        cloud sync that succeeds replaces the whole app anyway.
+        """
+        from ..const import DEFAULT_AUTOLIGHT_APP
+        from .lighting_settings import BRIGHT_MARGIN_KEY, EXIT_DELAY_KEY
+
+        app = self._data.get("apps", {}).get("automatic_lighting")
+        if not isinstance(app, dict):
+            return
+        actions = app.get("activity_actions")
+        if not isinstance(actions, dict) or "occupied" in actions:
+            return
+        former_default = copy.deepcopy(DEFAULT_AUTOLIGHT_APP)
+        del former_default["activity_actions"]["occupied"]
+        settings = (BRIGHT_MARGIN_KEY, EXIT_DELAY_KEY)
+        compared = {k: v for k, v in app.items() if k not in settings}
+        former = {k: v for k, v in former_default.items() if k not in settings}
+        if _without_descriptions(compared) != _without_descriptions(
+            json.loads(json.dumps(former))
+        ):
+            return
+        actions["occupied"] = copy.deepcopy(
+            DEFAULT_AUTOLIGHT_APP["activity_actions"]["occupied"]
+        )
+        _LOGGER.info("Cached automatic_lighting app had no occupied entry, added")
 
     async def apply_config_overrides_async(
         self,

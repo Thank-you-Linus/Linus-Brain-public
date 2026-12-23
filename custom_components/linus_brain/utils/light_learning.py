@@ -212,10 +212,9 @@ class LightLearning:
                 area_id
             )
 
-            # Update activity tracker and get current activity
-            activity = await self.coordinator.activity_tracker.async_evaluate_activity(
-                area_id
-            )
+            # Read the current activity without re-evaluating it: a light
+            # change must leave the area state and its pending timeouts alone
+            activity = self.coordinator.activity_tracker.get_activity(area_id)
             activity_duration = self.coordinator.activity_tracker.get_activity_duration(
                 area_id
             )

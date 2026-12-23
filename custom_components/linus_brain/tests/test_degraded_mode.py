@@ -628,17 +628,13 @@ async def _manual_light_action(
     hass: HomeAssistant, light_learning: Any, state: str = "on"
 ) -> None:
     """
-    Make a user change the light and hand the change to the light learning.
+    Make a user change the light; the event listener hands it to the capture.
 
-    The call goes to LightLearning.capture_light_action directly, as the event
-    listener would: the event bus does not reach it today (see
-    test_manual_light_change_reaches_the_capture_through_the_event_bus).
+    The change goes through the event bus only (#48): no direct call to
+    LightLearning.capture_light_action. `light_learning` is kept for the
+    callers' readability.
     """
-    context = Context(user_id=USER_ID)
-    old_state = hass.states.get(LIGHT_ID)
-    hass.states.async_set(LIGHT_ID, state, context=context)
-    new_state = hass.states.get(LIGHT_ID)
-    await light_learning.capture_light_action(LIGHT_ID, new_state, old_state, context)
+    hass.states.async_set(LIGHT_ID, state, context=Context(user_id=USER_ID))
     await hass.async_block_till_done()
 
 
@@ -930,11 +926,11 @@ class TestCloudFallsDuringOperation:
 
         await _manual_light_action(degraded_hass, light_learning)
 
-        assert light_learning.get_pending_count() >= 1
+        assert light_learning.get_pending_count() == 1
         assert fake_cloud.received_light_actions == []
 
         persisted = hass_storage["linus_brain.light_actions"]["data"]["entries"]
-        assert len(persisted) >= 1
+        assert len(persisted) == 1
         assert persisted[0]["payload"]["entity_id"] == LIGHT_ID
         assert persisted[0]["payload"]["instance_id"] == INSTANCE_ID
         assert_no_unexpected_errors()
@@ -957,27 +953,14 @@ class TestCloudFallsDuringOperation:
 
         context = Context(user_id=USER_ID)
         for state in ("on", "off"):
-            old_state = degraded_hass.states.get(LIGHT_ID)
             degraded_hass.states.async_set(LIGHT_ID, state, context=context)
-            new_state = degraded_hass.states.get(LIGHT_ID)
-            result = await light_learning.capture_light_action(
-                LIGHT_ID, new_state, old_state, context
-            )
-            assert result is None
+            await degraded_hass.async_block_till_done()
 
         assert light_learning.get_pending_count() == 2
         # capture_light_action reports what it swallows as an ERROR on
         # utils.light_learning, which the guard does not exempt
         assert_no_unexpected_errors()
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "The event listener drops light state changes: 'light' is not in "
-            "get_monitored_domains(), so capture_light_action is never reached "
-            "from the event bus. Production defect, out of scope of TK-57."
-        ),
-    )
     async def test_manual_light_change_reaches_the_capture_through_the_event_bus(
         self,
         degraded_hass,
@@ -996,7 +979,7 @@ class TestCloudFallsDuringOperation:
         degraded_hass.states.async_set(LIGHT_ID, "on", context=Context(user_id=USER_ID))
         await degraded_hass.async_block_till_done()
 
-        assert data["light_learning"].get_pending_count() >= 1
+        assert data["light_learning"].get_pending_count() == 1
         assert_no_unexpected_errors()
 
 

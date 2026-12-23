@@ -43,9 +43,9 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
   pas vidée entre-temps, c'est que vos lampes éclairaient le capteur : les lumières se rallument et
   restent allumées jusqu'à ce que la zone soit vide. Une mesure claire confirme l'extinction, mais
   seulement à partir de 2 minutes après : avant, vos lampes peuvent encore être en train de
-  s'éteindre (décidé le 9 novembre 2026). Tant que la zone est dans l'activité occupée (après 5
-  minutes de mouvement par défaut), la luminosité n'éteint pas les lumières : elles s'éteignent
-  quand la zone se vide. Avec l'option « Utiliser l'élévation solaire » (activée par défaut), une
+  s'éteindre (décidé le 9 novembre 2026). Il en va de même une fois la zone dans l'activité
+  occupée (après 5 minutes de mouvement par défaut) : quelqu'un qui reste dans la pièce ne garde
+  pas les lumières allumées en plein jour (décidé le 22 décembre 2026). Avec l'option « Utiliser l'élévation solaire » (activée par défaut), une
   zone est aussi sombre quand le soleil est à moins de 3° au-dessus de l'horizon, quelle que soit la
   luminosité. Une zone sans capteur de luminosité ne dépend que du soleil : si l'option est
   désactivée, elle n'est jamais considérée comme sombre ; le soleil peut y allumer les lumières,

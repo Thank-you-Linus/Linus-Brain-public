@@ -54,7 +54,7 @@
           "inactive_timeout": "Durée en secondes pendant laquelle une zone reste inactive après la fin de la présence, avant de passer à vide (1-3600s, défaut: 60). Appliquée à chaque démarrage de Linus Brain et à chaque enregistrement de ces options. Le bouton « Synchroniser maintenant » peut la remplacer par la valeur du cloud jusqu'au démarrage suivant.",
           "occupied_threshold": "Durée en secondes avant qu'une zone passe de mouvement à occupé (1-7200s, défaut: 300). Appliquée à chaque démarrage de Linus Brain et à chaque enregistrement de ces options. Le bouton « Synchroniser maintenant » peut la remplacer par la valeur du cloud jusqu'au démarrage suivant.",
           "occupied_inactive_timeout": "Durée en secondes avant qu'une zone passe de occupé à inactif (1-7200s, défaut: 300). Permet des délais plus longs pour une occupation prolongée.",
-          "environmental_check_interval": "Délai minimal en secondes entre deux allumages dus à l'obscurité (5-600s, défaut: 30). L'extinction due à la luminosité ne l'utilise pas : elle attend un délai fixe de 5 minutes."
+          "environmental_check_interval": "Délai minimal en secondes entre deux allumages dus à l'obscurité (5-600s, défaut: 30). L'extinction due à la luminosité ne l'utilise pas : elle attend son propre délai (5 minutes par défaut, réglé dans le cloud)."
         }
       }
     }

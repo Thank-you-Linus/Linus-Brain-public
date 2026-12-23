@@ -25,6 +25,7 @@ from ..const import (
     BRIGHT_OFF_SETTLE_SECONDS,
     ENVIRONMENTAL_EXIT_DELAY_SECONDS,
 )
+from . import lighting_settings
 from .action_executor import ActionExecutor
 from .app_storage import AppStorage
 from .condition_evaluator import ConditionEvaluator
@@ -409,7 +410,7 @@ class RuleEngine:
         Uses area_manager.get_area_environmental_state() to compute:
         - is_dark: dark by illuminance (below the darkness threshold option,
           default 20 lx; while a light of the area is on, bright again only above
-          that threshold + 130 lx) or sun elevation < 3° (sun only with the sun
+          that threshold + the app's brightness margin, default 130 lx) or sun elevation < 3° (sun only with the sun
           elevation option)
 
         Args:
@@ -1033,18 +1034,22 @@ class RuleEngine:
                             )
                             return
 
-                        # The delay is fixed (not the activity's timeout, which can be
-                        # 1 s) and no exit cooldown applies: the delay, the dead band
-                        # and the self-correction keep the lights from flapping
+                        # The delay is the app's (not the activity's timeout, which
+                        # can be 1 s; issue #50: from the cloud, at least 60 s) and no
+                        # exit cooldown applies: the delay, the dead band and the
+                        # self-correction keep the lights from flapping
+                        exit_delay = lighting_settings.exit_delay_seconds(
+                            app, ENVIRONMENTAL_EXIT_DELAY_SECONDS
+                        )
                         _LOGGER.info(
                             f"Environmental transition with conditions not met for {area_id} "
                             f"(activity: {current_activity}), scheduling exit actions with "
-                            f"{ENVIRONMENTAL_EXIT_DELAY_SECONDS}s delay"
+                            f"{exit_delay:g}s delay"
                         )
                         self._schedule_exit_action_timeout(
                             area_id,
                             on_exit,
-                            ENVIRONMENTAL_EXIT_DELAY_SECONDS,
+                            exit_delay,
                             current_activity,
                             previous_activity,
                         )
@@ -1120,7 +1125,7 @@ class RuleEngine:
 
         The enter cooldown is the minimum delay between two turn-ons for darkness:
         environmental_check_interval from app_storage (default 30 s). Only "enter"
-        is checked: the brightness turn-off has its own fixed delay, the dead band
+        is checked: the brightness turn-off has its own delay (the app's), the dead band
         and the self-correction, and its "exit" timestamp is only a record (issue
         #4); the self-correction uses _bright_off_pending, not this timestamp.
 
@@ -1339,9 +1344,10 @@ class RuleEngine:
 
         - the area's switch turned off: the lights are left alone, as it promises;
         - the area empty: its own action turns the lights off;
-        - the activity now has no exit in the app (occupied, in the default app,
-          has no actions at all): a turn-off there would leave the room dark,
-          since no turn-on for darkness exists in that activity to correct it;
+        - the activity now has no exit in the app (a custom app; the default
+          one has an exit in movement, occupied and inactive, issue #46): a
+          turn-off there would leave the room dark, since no turn-on for
+          darkness exists in that activity to correct it;
         - every light of the area already off (turned off by hand): nothing to
           turn off, and a turn-off marked for a reading that judges it would
           let a later dark reading suspend the area wrongly;

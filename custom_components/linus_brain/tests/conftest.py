@@ -3,6 +3,7 @@ Pytest configuration and fixtures for Linus Brain tests.
 """
 
 import importlib
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -279,3 +280,15 @@ def no_exit_delay(monkeypatch):
     for name in RULE_ENGINE_MODULES:
         module = importlib.import_module(name)
         monkeypatch.setattr(module, "ENVIRONMENTAL_EXIT_DELAY_SECONDS", 0)
+
+
+@pytest.fixture(autouse=True)
+def reset_lighting_settings_warnings():
+    """Each test sees the first warning of a bad lighting setting (issue #50).
+
+    utils.lighting_settings warns once per bad value for the life of the process;
+    forget them before each test, in every copy of the module.
+    """
+    for name, module in list(sys.modules.items()):
+        if name.endswith("utils.lighting_settings") and module is not None:
+            module._warned.clear()

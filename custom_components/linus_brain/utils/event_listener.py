@@ -17,7 +17,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import EVENT_STATE_CHANGED
-from homeassistant.core import Event, HomeAssistant, State, callback, split_entity_id
+from homeassistant.core import (
+    Context,
+    Event,
+    HomeAssistant,
+    State,
+    callback,
+    split_entity_id,
+)
 
 from .state_validator import is_state_valid
 from .timeout_manager import TimeoutManager
@@ -102,8 +109,9 @@ class EventListener:
         if domain not in monitored_domains:
             return False
 
-        # For media_player and light, always process
-        if domain in ("media_player", "light"):
+        # For media_player, always process (lights never get here: they are
+        # routed before this filter, see _route_light_change)
+        if domain == "media_player":
             return True
 
         # Try to get device_class from state attributes first, then from entity_registry
@@ -230,6 +238,15 @@ class EventListener:
             )
             return
 
+        domain = split_entity_id(entity_id)[0]
+
+        # Lights are routed before _should_process_entity: 'light' is not a
+        # monitored domain (it would make light changes re-evaluate areas), so
+        # the filter below would drop every light change (#48).
+        if domain == "light":
+            self._route_light_change(entity_id, new_state, old_state, event.context)
+            return
+
         if not self._should_process_entity(entity_id, new_state):
             return
 
@@ -239,17 +256,6 @@ class EventListener:
         _LOGGER.debug(
             f"State changed for {entity_id}: {old_state.state if old_state else 'unknown'} -> {new_state.state}"
         )
-
-        domain = split_entity_id(entity_id)[0]
-
-        if domain == "light" and self.light_learning:
-            task = self.hass.async_create_task(
-                self.light_learning.capture_light_action(
-                    entity_id, new_state, old_state, event.context
-                )
-            )
-            task.add_done_callback(self._handle_task_exception)
-            return
 
         area = self.coordinator.area_manager.get_entity_area(entity_id)
 
@@ -276,6 +282,77 @@ class EventListener:
             self.coordinator.async_send_area_update(area)
         )
         task.add_done_callback(self._handle_task_exception)
+
+    @callback
+    def _route_light_change(
+        self,
+        entity_id: str,
+        new_state: State,
+        old_state: State | None,
+        context: Context,
+    ) -> None:
+        """
+        Forward a light state change of an area to _async_light_changed.
+
+        Only a change from one valid state to another valid state of a light
+        assigned to an area goes through; attribute-only changes (brightness,
+        color) and changes to unavailable/unknown do not. A light change never
+        updates an area, never goes through the debounce and never evaluates
+        rules: area activity and lighting behave exactly as before.
+        """
+        if old_state and old_state.state == new_state.state:
+            return
+
+        if not is_state_valid(new_state):
+            _LOGGER.debug(
+                f"Ignoring {entity_id}: transition to invalid state {new_state.state}"
+            )
+            return
+
+        area_id = self.coordinator.area_manager.get_entity_area(entity_id)
+        if not area_id:
+            _LOGGER.debug(f"Light {entity_id} has no area, ignoring its change")
+            return
+
+        task = self.hass.async_create_task(
+            self._async_light_changed(entity_id, area_id, new_state, old_state, context)
+        )
+        task.add_done_callback(self._handle_task_exception)
+
+    async def _async_light_changed(
+        self,
+        entity_id: str,
+        area_id: str,
+        new_state: State,
+        old_state: State | None,
+        context: Context,
+    ) -> None:
+        """
+        Handle a state change of a light of an area.
+
+        Single entry point of light changes. The event's Context is passed
+        whole: context.id, context.parent_id (the command that caused the
+        change, if any) and context.user_id (the user, if any). Telling Linus
+        Brain's own commands from external changes is left to the caller of
+        this hook (see ActionExecutor.is_own_context).
+
+        Args:
+            entity_id: The light entity ID
+            area_id: The area the light belongs to
+            new_state: New state of the light
+            old_state: Previous state of the light (may be None)
+            context: Context of the state change event
+        """
+        _LOGGER.debug(
+            f"Light {entity_id} in {area_id}: "
+            f"{old_state.state if old_state else 'unknown'} -> {new_state.state} "
+            f"(context={context.id}, parent={context.parent_id}, "
+            f"user={context.user_id})"
+        )
+        if self.light_learning:
+            await self.light_learning.capture_light_action(
+                entity_id, new_state, old_state, context
+            )
 
     def _handle_task_exception(self, task: asyncio.Task[Any]) -> None:
         try:

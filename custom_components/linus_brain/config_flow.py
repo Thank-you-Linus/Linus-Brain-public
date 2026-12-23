@@ -353,7 +353,7 @@ class LinusBrainOptionsFlow(config_entries.OptionsFlow):
                 ),
                 "environmental_check_interval_desc": (
                     "Minimum time in seconds between two times the lights turn on because the area got dark. "
-                    "Turning them off for brightness does not use it: it waits a fixed 5 minutes. "
+                    "Turning them off for brightness does not use it: it waits its own delay (5 minutes by default, set in the cloud). "
                     "Default: 30 seconds. Range: 5-600 seconds."
                 ),
             },
