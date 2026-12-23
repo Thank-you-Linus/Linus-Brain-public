@@ -23,6 +23,7 @@ detection binary sensors including themselves).
 """
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from ..utils.insights_manager import InsightsManager
 
 from ..const import (
+    BRIGHT_MARGIN_INSIGHT,
     BRIGHT_MARGIN_LUX,
     CONF_PRESENCE_DETECTION_CONFIG,
     DEFAULT_ACTIVITY_TYPES,
@@ -231,6 +233,10 @@ class AreaManager:
         # Areas where a light turned off by someone else than Linus Brain stops
         # the automatic turn-on and dimming until the area is empty (issue #49)
         self._manual_off_suspended: set[str] = set()
+        # The instance whose learned margins apply (TK-956): set by the setup
+        # only with the trust contract accepted; None, the app's margin applies
+        # in every area
+        self.learned_margin_instance: Callable[[], str | None] | None = None
 
     def _autolight_app(self) -> dict[str, Any] | None:
         """The automatic lighting app as stored (cloud, cache or fallback), if any.
@@ -242,6 +248,38 @@ class AreaManager:
             return None
         app = self._app_storage.get_apps().get(lighting_settings.AUTOLIGHT_APP_ID)
         return app if isinstance(app, dict) else None
+
+    def get_bright_margin(self, area_id: str) -> tuple[float, str]:
+        """The brightness margin of an area, in lux, and where it comes from.
+
+        The margin learned for the area (insight bright_margin_lux of this
+        instance, TK-956) when there is a usable one, the trust contract is
+        accepted and the instance is known: ("learned"); otherwise the automatic
+        lighting app's bright_margin_lux, or BRIGHT_MARGIN_LUX: ("app").
+        """
+        learned = self._learned_bright_margin(area_id)
+        if learned is not None:
+            return learned, "learned"
+        margin = lighting_settings.bright_margin_lux(
+            self._autolight_app(), BRIGHT_MARGIN_LUX
+        )
+        return margin, "app"
+
+    def _learned_bright_margin(self, area_id: str) -> float | None:
+        if self._insights_manager is None or self.learned_margin_instance is None:
+            return None
+        instance_id = self.learned_margin_instance()
+        if not instance_id:
+            return None
+        insight = self._insights_manager.get_instance_insight(
+            instance_id, area_id, BRIGHT_MARGIN_INSIGHT
+        )
+        if not isinstance(insight, dict):
+            return None
+        value = insight.get("value")
+        if not isinstance(value, dict):
+            return None
+        return lighting_settings.learned_bright_margin_lux(value.get("margin_lux"))
 
     def suspend_bright_off(self, area_id: str) -> None:
         """Stop brightness from turning the lights off until the area is empty."""
@@ -1081,11 +1119,14 @@ class AreaManager:
           only with the sun elevation option). By illuminance it is dark below the
           darkness threshold (option, default 20 lx). While a light of the area is
           on, it is bright again only above that threshold + the brightness margin
-          (the automatic lighting app's bright_margin_lux, default BRIGHT_MARGIN_LUX)
-          and keeps its previous state in between; with every light off, the single
-          threshold decides
+          (get_bright_margin: the margin learned for the area, else the automatic
+          lighting app's bright_margin_lux, default BRIGHT_MARGIN_LUX) and keeps its
+          previous state in between; with every light off, the single threshold
+          decides
         - dark_threshold, bright_threshold: the two limits actually applied (the
           same value when every light is off)
+        - bright_margin_lux, bright_margin_source: the margin of the area and
+          where it comes from ("learned" or "app"), even with every light off
         - exit_delay_seconds: the delay before brightness turns the lights off, as
           the automatic lighting app gives it (default ENVIRONMENTAL_EXIT_DELAY_SECONDS)
         - bright_off_suspended: brightness no longer turns the lights off
@@ -1131,12 +1172,9 @@ class AreaManager:
         )
 
         dark_threshold = self.get_dark_threshold(area_id, instance_id)
-        autolight_app = self._autolight_app()
-        bright_margin = lighting_settings.bright_margin_lux(
-            autolight_app, BRIGHT_MARGIN_LUX
-        )
+        bright_margin, bright_margin_source = self.get_bright_margin(area_id)
         exit_delay = lighting_settings.exit_delay_seconds(
-            autolight_app, ENVIRONMENTAL_EXIT_DELAY_SECONDS
+            self._autolight_app(), ENVIRONMENTAL_EXIT_DELAY_SECONDS
         )
 
         # The dead band applies only while a lamp of the area can light the
@@ -1177,6 +1215,8 @@ class AreaManager:
             "is_dark": is_dark,
             "dark_threshold": dark_threshold,
             "bright_threshold": bright_threshold,
+            "bright_margin_lux": bright_margin,
+            "bright_margin_source": bright_margin_source,
             "exit_delay_seconds": exit_delay,
             "bright_off_suspended": area_id in self._bright_off_suspended,
             "manual_off_suspended": area_id in self._manual_off_suspended,

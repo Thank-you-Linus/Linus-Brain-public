@@ -1,5 +1,6 @@
 """
-Brightness margin and exit delay of the automatic lighting app (issue #50, step 1).
+Brightness margin and exit delay of the automatic lighting app (issue #50, step 1),
+and the margin learned per area (step 2, TK-956: learned_bright_margin_lux).
 
 The automatic lighting app carries two settings at the app level, read with the
 app (cloud, then cache, then DEFAULT_AUTOLIGHT_APP):
@@ -50,26 +51,36 @@ def _read(
     value = app.get(key)
     if value is None:
         return default
-    usable = (
+    if _usable(value, minimum, maximum):
+        return float(value)
+    _warn_once(key, value, minimum, maximum, f"using the default {default:g}")
+    return default
+
+
+def _usable(value: Any, minimum: float, maximum: float | None) -> bool:
+    return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
         and math.isfinite(value)
         and value >= minimum
         and (maximum is None or value < maximum)
     )
-    if usable:
-        return float(value)
+
+
+def _warn_once(
+    key: str, value: Any, minimum: float, maximum: float | None, fallback: str
+) -> None:
     marker = (key, repr(value))
-    if marker not in _warned:
-        _warned.add(marker)
-        expected = f">= {minimum:g}"
-        if maximum is not None:
-            expected += f" and < {maximum:.0f}"
-        _LOGGER.warning(
-            f"Automatic lighting: {key}={value!r} is out of bounds "
-            f"(a number {expected} is expected), using the default {default:g}"
-        )
-    return default
+    if marker in _warned:
+        return
+    _warned.add(marker)
+    expected = f">= {minimum:g}"
+    if maximum is not None:
+        expected += f" and < {maximum:.0f}"
+    _LOGGER.warning(
+        f"Automatic lighting: {key}={value!r} is out of bounds "
+        f"(a number {expected} is expected), {fallback}"
+    )
 
 
 def bright_margin_lux(app: Any, default: float) -> float:
@@ -77,6 +88,27 @@ def bright_margin_lux(app: Any, default: float) -> float:
     return _read(
         app, BRIGHT_MARGIN_KEY, default, MIN_BRIGHT_MARGIN_LUX, MAX_BRIGHT_MARGIN_LUX
     )
+
+
+def learned_bright_margin_lux(value: Any) -> float | None:
+    """The margin learned for an area (TK-956), if usable, else None.
+
+    None or a missing value gives None silently (no margin learned yet). A value
+    out of the margin's bounds gives None and one warning: the app's margin
+    applies then.
+    """
+    if value is None:
+        return None
+    if _usable(value, MIN_BRIGHT_MARGIN_LUX, MAX_BRIGHT_MARGIN_LUX):
+        return float(value)
+    _warn_once(
+        "learned " + BRIGHT_MARGIN_KEY,
+        value,
+        MIN_BRIGHT_MARGIN_LUX,
+        MAX_BRIGHT_MARGIN_LUX,
+        "using the app's margin",
+    )
+    return None
 
 
 def exit_delay_seconds(app: Any, default: float) -> float:

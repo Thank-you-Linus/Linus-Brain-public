@@ -74,12 +74,30 @@ class ActionExecutor:
         Returns:
             True if context.id or context.parent_id is one of Linus Brain's
         """
+        return self.own_command_id(context) is not None
+
+    def own_command_id(self, context: Context | None) -> str | None:
+        """
+        The id of the Linus Brain call that caused a state change, if any.
+
+        Every light changed by one call (its entity ids, a group's members, a
+        script's steps) carries that call's Context as id or parent_id, so two
+        changes share this id only when one call caused both.
+
+        Args:
+            context: Context of the state change event
+
+        Returns:
+            context.id or context.parent_id, whichever is one of Linus Brain's
+            calls (context.id first); None otherwise
+        """
         if context is None:
-            return False
-        return (
-            context.id in self._own_context_ids
-            or context.parent_id in self._own_context_ids
-        )
+            return None
+        if context.id in self._own_context_ids:
+            return context.id
+        if context.parent_id in self._own_context_ids:
+            return context.parent_id
+        return None
 
     async def execute_actions(
         self,

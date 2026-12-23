@@ -703,3 +703,41 @@ class TestAsyncPing:
         await client.async_ping()
 
         assert [r for r in caplog.records if r.levelname == "ERROR"] == []
+
+
+class TestRecordLightJump:
+    """record_light_jump sends the area and the jump only (TK-956)."""
+
+    async def test_sends_exactly_the_area_and_the_jump(self):
+        client = _make_client(
+            posts=[_FakeResponse(200, {"samples": 5, "margin_lux": 125.0})]
+        )
+
+        result = await client.record_light_jump("salon", 80.0)
+
+        assert result == {"samples": 5, "margin_lux": 125.0}
+        args, kwargs = client.session.post.call_args
+        assert args[0] == "https://demo.supabase.co/rest/v1/rpc/record_light_jump"
+        assert kwargs["json"] == {"p_area_id": "salon", "p_jump_lux": 80.0}
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            _FakeResponse(404, text='{"code":"PGRST202"}'),
+            _FakeResponse(401, text='{"code":"42501","message":"permission denied"}'),
+            _FakeResponse(400, text='{"code":"23514"}'),
+            _FakeResponse(200, None),
+        ],
+        ids=["function_unknown", "refused", "check_violation", "no_body"],
+    )
+    async def test_refusal_gives_none_without_warning(self, response, caplog):
+        client = _make_client(posts=[response])
+
+        assert await client.record_light_jump("salon", 80.0) is None
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    async def test_cloud_unreachable_gives_none(self):
+        client = _make_client()
+        _break_network(client, aiohttp.ClientError)
+
+        assert await client.record_light_jump("salon", 80.0) is None

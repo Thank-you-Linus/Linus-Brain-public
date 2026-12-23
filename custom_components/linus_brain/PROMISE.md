@@ -28,8 +28,8 @@ In brackets, the name of the Home Assistant entity concerned.
 - **Darkness threshold** (`dark_threshold`): below this light level, an area with an illuminance
   sensor is considered dark. 20 lx by default; you can change it in the integration options ("Dark
   Lux Threshold"), and your value is the one automatic lighting uses. While a light of the area is
-  on, the area becomes bright again only above this threshold + 130 lx (150 lx by default); in
-  between, it stays as it was, so the light of your lamps cannot make them turn off and on in a
+  on, the area becomes bright again only above this threshold + a margin (130 lx by default, so
+  150 lx, or the margin learned for the area, see below); in between, it stays as it was, so the light of your lamps cannot make them turn off and on in a
   loop. With every light of the area off, the threshold alone decides (decided on 9 November 2026).
   Automatic lighting waits 5 minutes before turning the lights off because the area became bright,
   and turns them off only if the light level is then still above that limit; otherwise it waits 5
@@ -46,6 +46,16 @@ In brackets, the name of the Home Assistant entity concerned.
   lights on, never off: only an empty area does. The entity shows the threshold applied: your
   setting, or 20 lx. It is not yet a threshold computed for your home. The activity entity
   (`activity`) shows the two limits applied and whether turning off for brightness is suspended.
+  **Margin learned per area**: when Linus Brain itself turns on the lights of an area, with every light of
+  the area off and steady natural light (within 15 lx for 2 minutes), it measures how much the light
+  level has risen 2 minutes later; any other light of the area turned on or off in that time
+  cancels the measure (not a brightness or color change of a light already on, nor a light leaving
+  or entering 'unavailable', such as a bulb on a wall switch). A turn-on by someone else is never measured, and a rise of the light level alone never
+  counts as a turn-on (decided on 23 December 2026). From 5 such turn-ons, the margin of the area
+  becomes 1.25 × the median of its last 20 rises, rounded up to 0.1 lx; until then, and in an area
+  without an illuminance sensor, the margin stays 130 lx. Only with the trust contract accepted: the
+  rise and the area id go to the Linus cloud, which computes the margin. The activity entity shows
+  the margin applied and whether it is learned or the default one.
 - **Diagnostics and sync** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`): date of the last sync, state of the cloud connection, errors, monitored
   areas, rule triggers, and a button to sync now.
@@ -63,9 +73,9 @@ section, once they exist.
 
 These features are **not available yet**. They are not promised for any given date.
 
-- **Thresholds computed for your home**: a darkness threshold and a brightness that Linus Brain
-  computes by itself for each of your areas. Today, the only threshold specific to your installation
-  is the one you set in the options.
+- **Darkness threshold computed for your home**: a darkness threshold that Linus Brain computes by
+  itself for each of your areas. Today, the only darkness threshold specific to your installation is
+  the one you set in the options (the brightness margin is learned per area, see above).
 - **Rules inferred from your habits**: automations suggested from what your home actually does.
 - **Taking your manual light changes into account**: when you turn a light back on or adjust it by
   hand, Linus Brain does not take it into account yet.

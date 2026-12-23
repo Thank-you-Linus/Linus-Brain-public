@@ -327,6 +327,22 @@ async def test_an_external_change_is_not_recognised(hass, context):
     assert executor.is_own_context(context) is False
 
 
+async def test_own_command_id_names_the_call_behind_a_change(hass):
+    executor = _executor(hass, [DIMMABLE])
+    await executor.execute_actions([_turn_off()], "area")
+    await executor.execute_actions([_turn_off()], "area")
+    first, second = (
+        c.kwargs["context"] for c in hass.services.async_call.call_args_list
+    )
+
+    assert executor.own_command_id(first) == first.id
+    assert executor.own_command_id(Context(parent_id=first.id)) == first.id
+    assert executor.own_command_id(second) == second.id != first.id
+    assert executor.own_command_id(Context(user_id="user-1")) is None
+    assert executor.own_command_id(Context(parent_id=Context().id)) is None
+    assert executor.own_command_id(None) is None
+
+
 async def test_only_the_last_contexts_are_remembered(hass, monkeypatch):
     monkeypatch.setattr(action_executor, "OWN_CONTEXTS_MAX_ENTRIES", 2)
     executor = _executor(hass, [DIMMABLE])

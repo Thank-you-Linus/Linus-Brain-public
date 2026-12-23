@@ -428,7 +428,8 @@ class RuleEngine:
         Uses area_manager.get_area_environmental_state() to compute:
         - is_dark: dark by illuminance (below the darkness threshold option,
           default 20 lx; while a light of the area is on, bright again only above
-          that threshold + the app's brightness margin, default 130 lx) or sun elevation < 3° (sun only with the sun
+          that threshold + the area's learned brightness margin, or the app's,
+          default 130 lx) or sun elevation < 3° (sun only with the sun
           elevation option)
 
         Args:

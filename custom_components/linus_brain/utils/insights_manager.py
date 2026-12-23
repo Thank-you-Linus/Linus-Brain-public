@@ -362,6 +362,18 @@ class InsightsManager:
         _LOGGER.debug(f"No insight found for {area_id}/{insight_type}, using default")
         return default
 
+    def get_instance_insight(
+        self, instance_id: str, area_id: str, insight_type: str
+    ) -> dict[str, Any] | None:
+        """
+        The insight of this instance for this area, without any fallback.
+
+        For a value learned from the household's own data (TK-956: the
+        brightness margin of an area): a global insight of the same type
+        never stands for it.
+        """
+        return self._cache.get((instance_id, area_id, insight_type))
+
     def get_all_insights_for_area(
         self, instance_id: str, area_id: str
     ) -> dict[str, dict[str, Any]]:

@@ -46,6 +46,7 @@ from .utils.cloud_recovery import CloudRecoveryManager
 from .utils.event_listener import EventListener
 from .utils.insights_manager import InsightsManager
 from .utils.learning_phase import async_setup_learning_phase
+from .utils.light_jump import build_meter, cloud_recorder
 from .utils.light_learning import LightLearning
 from .utils.rule_engine import RuleEngine
 
@@ -622,6 +623,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Link rule_engine to coordinator for activity-triggered evaluations
     coordinator.rule_engine = rule_engine
+
+    # Brightness margin learned per area (issue #50, step 2, TK-956): only with
+    # the trust contract accepted. The meter measures the lux jump of Linus
+    # Brain's own turn-ons (its Context), the cloud learns the area's margin,
+    # and the area manager applies it.
+    if consent_given:
+        light_jump_meter = build_meter(
+            hass,
+            coordinator.area_manager,
+            rule_engine.action_executor.own_command_id,
+            cloud_recorder(
+                consent_given,
+                lambda: coordinator.instance_id,
+                coordinator.supabase_client,
+                insights_manager,
+            ),
+        )
+        event_listener.light_jump_meter = light_jump_meter
+        entry.async_on_unload(light_jump_meter.shutdown)
+        coordinator.area_manager.learned_margin_instance = (
+            lambda: coordinator.instance_id
+        )
 
     # Link coordinator to activity_tracker for timeout-triggered updates
     coordinator.activity_tracker.coordinator = coordinator

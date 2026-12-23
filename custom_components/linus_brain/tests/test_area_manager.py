@@ -981,6 +981,130 @@ class TestLightingSettingsFromTheApp:
         assert result["exit_delay_seconds"] == 120
 
 
+def _margin_row(margin, *, instance="instance-1", area="living_room"):
+    """An insight row bright_margin_lux as the cloud writes it (TK-956)."""
+    return {
+        "instance_id": instance,
+        "area_id": area,
+        "insight_type": "bright_margin_lux",
+        "value": {"margin_lux": margin},
+        "confidence": 0.25,
+    }
+
+
+class TestLearnedMarginPerArea:
+    """The margin learned for an area (TK-956) replaces the app's in that area only.
+
+    Only the instance's own insight bright_margin_lux of that area counts, with
+    the trust contract accepted (learned_margin_instance set by the setup) and a
+    known instance; otherwise the app's margin applies.
+    """
+
+    INSTANCE = "instance-1"
+
+    @staticmethod
+    def _insights(rows):
+        from ..utils.insights_manager import InsightsManager
+
+        insights = InsightsManager(MagicMock())
+        insights._populate_cache(rows)
+        return insights
+
+    def _setup(self, area_manager, rows, instance="instance-1"):
+        area_manager._app_storage = None
+        area_manager._insights_manager = self._insights(rows)
+        area_manager.learned_margin_instance = lambda: instance
+
+    def test_learned_margin_applies_to_its_area(self, area_manager, hass, caplog):
+        self._setup(area_manager, [_margin_row(40)])
+
+        result = _read(area_manager, hass, 10)
+        assert result["bright_threshold"] == 60
+        assert result["bright_margin_lux"] == 40
+        assert result["bright_margin_source"] == "learned"
+        assert _read(area_manager, hass, 60)["is_dark"] is True
+        assert _read(area_manager, hass, 61)["is_dark"] is False
+        kitchen = _read(area_manager, hass, 10, area_id="kitchen")
+        assert kitchen["bright_margin_lux"] == 130
+        assert kitchen["bright_margin_source"] == "app"
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_lights_off_single_threshold_still(self, area_manager, hass):
+        self._setup(area_manager, [_margin_row(40)])
+
+        result = _read(area_manager, hass, 10, light="off")
+        assert result["bright_threshold"] == 20
+        assert result["bright_margin_source"] == "learned"
+
+    @pytest.mark.parametrize(
+        ("rows", "instance", "wired"),
+        [
+            pytest.param([], "instance-1", True, id="nothing-learned"),
+            pytest.param(
+                [_margin_row(40, instance="other")],
+                "instance-1",
+                True,
+                id="other-instance",
+            ),
+            pytest.param(
+                [_margin_row(40, instance=None)],
+                "instance-1",
+                True,
+                id="global-insight",
+            ),
+            pytest.param(
+                [_margin_row(40)],
+                None,
+                True,
+                id="instance-unknown",
+            ),
+            pytest.param(
+                [_margin_row(40)],
+                "instance-1",
+                False,
+                id="no-consent",
+            ),
+            pytest.param(
+                [_margin_row(None)],
+                "instance-1",
+                True,
+                id="margin-null",
+            ),
+        ],
+    )
+    def test_otherwise_the_apps_margin(self, area_manager, hass, rows, instance, wired):
+        self._setup(area_manager, rows, instance)
+        if not wired:
+            area_manager.learned_margin_instance = None
+
+        result = _read(area_manager, hass, 10)
+        assert result["bright_threshold"] == 150
+        assert result["bright_margin_source"] == "app"
+
+    def test_without_insights_manager_the_apps_margin(self, area_manager, hass):
+        self._setup(area_manager, [_margin_row(40)])
+        area_manager._insights_manager = None
+
+        assert area_manager.get_bright_margin("living_room") == (130.0, "app")
+
+    @pytest.mark.parametrize("margin", [-5, 1_000_000, "40", True, float("nan")])
+    def test_out_of_bounds_learned_margin(self, area_manager, hass, caplog, margin):
+        self._setup(area_manager, [_margin_row(margin)])
+
+        assert area_manager.get_bright_margin("living_room") == (130.0, "app")
+        messages = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert any("learned bright_margin_lux" in m for m in messages)
+
+    def test_value_not_a_dict(self, area_manager, hass):
+        row = _margin_row(40)
+        row["value"] = 40
+        self._setup(area_manager, [row])
+
+        assert area_manager.get_bright_margin("living_room") == (130.0, "app")
+
+
 class TestActivitySensorDarkStateAttributes:
     """The activity sensor shows the applied limits and the suspension (issue #4)."""
 
@@ -1017,6 +1141,8 @@ class TestActivitySensorDarkStateAttributes:
         assert attributes["dark_threshold"] == 50
         assert attributes["bright_threshold"] == 180
         assert attributes["exit_delay_seconds"] == 300
+        assert attributes["bright_margin_lux"] == 130
+        assert attributes["bright_margin_source"] == "app"
         assert attributes["bright_off_suspended"] is False
 
         area_manager.suspend_bright_off("living_room")

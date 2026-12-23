@@ -101,6 +101,23 @@ DEFAULT_DARK_THRESHOLD_SUN_ELEVATION = (
 # Default of the automatic lighting app's bright_margin_lux (issue #50: the cloud
 # carries it, see utils/lighting_settings.py; at least 0)
 BRIGHT_MARGIN_LUX = 130.0
+# Brightness margin learned per area (issue #50, step 2, TK-956). Brain measures the
+# lux jump of a turn-on made by Linus Brain itself (its own Context, never a lux
+# variation) and the cloud learns from these jumps a margin per area (insight
+# BRIGHT_MARGIN_INSIGHT), which replaces the app's bright_margin_lux in that area.
+# Values proposed by the session of 2026-12-23, adjustable:
+# - the reading that measures the jump is taken this long after the turn-on, and
+#   any other light change of the area in that time cancels the measure
+LIGHT_JUMP_WINDOW_SECONDS = 120
+# - the area's illuminance must have stayed within +/- this for that long before
+#   the turn-on (natural light stable)
+LIGHT_JUMP_STABLE_SECONDS = 120
+LIGHT_JUMP_STABLE_TOLERANCE_LUX = 15.0
+# - other turn-ons of the same Linus Brain call (its Context or a child of it:
+#   its other lights, a group's members) within this delay belong to the same
+#   measure; a turn-on by another call cancels it
+LIGHT_JUMP_GROUP_SECONDS = 5
+BRIGHT_MARGIN_INSIGHT = "bright_margin_lux"
 # Delay before brightness turns the lights off, whatever the activity's timeout.
 # Default of the automatic lighting app's exit_delay_seconds (issue #50, at least 60 s)
 ENVIRONMENTAL_EXIT_DELAY_SECONDS = 300

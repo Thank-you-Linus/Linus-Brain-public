@@ -32,8 +32,8 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
   capteur de luminosité est considérée comme sombre. Par défaut 20 lx ; vous pouvez le changer dans
   les options de l'intégration (« Seuil de luminosité pour obscurité »), et c'est votre valeur que
   l'éclairage automatique utilise. Tant qu'une lumière de la zone est allumée, la zone ne redevient
-  claire qu'au-dessus de ce seuil + 130 lx (150 lx par défaut) ; entre les deux, elle reste dans son
-  état, si bien que la lumière de vos lampes ne les fait pas s'éteindre et se rallumer en boucle.
+  claire qu'au-dessus de ce seuil + une marge (130 lx par défaut, soit 150 lx, ou la marge apprise
+  pour la zone, voir plus bas) ; entre les deux, elle reste dans son état, si bien que la lumière de vos lampes ne les fait pas s'éteindre et se rallumer en boucle.
   Toutes les lumières de la zone éteintes, le seuil seul décide (décidé le 9 novembre 2026).
   L'éclairage automatique attend 5 minutes avant d'éteindre les lumières parce que la zone est
   devenue claire, et ne les éteint que si la luminosité est alors encore au-dessus de cette limite ;
@@ -53,6 +53,18 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
   réglage, ou 20 lx. Ce n'est pas encore un seuil calculé pour votre maison. L'entité d'activité
   (`activity`) affiche les deux limites appliquées et si l'extinction par la luminosité est
   suspendue.
+  **Marge apprise par zone** : quand Linus Brain allume lui-même les lumières d'une zone, toutes ses lumières
+  éteintes et la lumière naturelle stable (à 15 lx près pendant 2 minutes), il mesure de combien la
+  luminosité a monté 2 minutes plus tard ; tout autre allumage ou extinction d'une lumière de la zone
+  pendant ce temps annule la mesure (pas un changement de luminosité ou de couleur d'une lumière
+  déjà allumée, ni une lumière qui sort d'« indisponible » ou y passe, comme une ampoule sur
+  interrupteur mural). Un allumage fait par quelqu'un d'autre n'est jamais mesuré, et une hausse
+  de luminosité seule ne compte jamais comme un allumage (décidé le 23 décembre 2026). À partir de
+  5 allumages de ce type, la marge de la zone devient 1,25 × la médiane de ses 20 dernières hausses,
+  arrondie au dixième de lux supérieur ; d'ici là, et dans une zone sans capteur de luminosité, la
+  marge reste 130 lx. Seulement avec le contrat de confiance accepté : la hausse et l'identifiant de
+  la zone partent au cloud Linus, qui calcule la marge. L'entité d'activité affiche la marge appliquée
+  et si elle est apprise ou celle par défaut.
 - **Diagnostics et synchro** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`) : date de la dernière synchronisation, état de la connexion au cloud,
   erreurs, zones surveillées, déclenchements des règles, et un bouton pour synchroniser maintenant.
@@ -70,9 +82,10 @@ période serviront aux fonctions de la section suivante, quand elles existeront.
 
 Ces fonctions ne sont **pas encore disponibles**. Elles ne sont pas promises pour une date donnée.
 
-- **Seuils calculés pour votre foyer** : un seuil d'obscurité et une luminosité que Linus Brain
-  calcule lui-même pour chacune de vos zones. Aujourd'hui, le seul seuil propre à votre installation
-  est celui que vous réglez dans les options.
+- **Seuil d'obscurité calculé pour votre foyer** : un seuil d'obscurité que Linus Brain calcule
+  lui-même pour chacune de vos zones. Aujourd'hui, le seul seuil d'obscurité propre à votre
+  installation est celui que vous réglez dans les options (la marge de luminosité, elle, est apprise
+  par zone, voir plus haut).
 - **Règles déduites de vos habitudes** : des automatisations proposées à partir de ce que fait
   réellement votre maison.
 - **Prise en compte de vos gestes manuels sur les lumières** : quand vous rallumez ou réglez une

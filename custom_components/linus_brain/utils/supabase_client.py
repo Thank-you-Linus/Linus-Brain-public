@@ -1063,6 +1063,36 @@ class SupabaseClient:
         else:
             return False
 
+    async def record_light_jump(
+        self, area_id: str, jump_lux: float
+    ) -> dict[str, Any] | None:
+        """
+        Send the lux jump of a turn-on made by Linus Brain (TK-956).
+
+        The cloud ties it to the caller's own instance, keeps the area's last
+        20 jumps and, from 5 of them, writes the area's brightness margin
+        (insight bright_margin_lux). Only the area id and the jump are sent.
+
+        Args:
+            area_id: The area of the lights
+            jump_lux: The lux jump, > 0
+
+        Returns:
+            {"samples": n, "margin_lux": margin or None}, or None when the
+            cloud refused or could not be reached (logged at debug level:
+            until the migration is applied, the function is unknown)
+        """
+        status, data = await self._http_post(
+            f"{self.rest_url}/rpc/record_light_jump",
+            {"p_area_id": area_id, "p_jump_lux": jump_lux},
+            operation="record light jump",
+            log_errors=False,
+        )
+        if status in (200, 201) and isinstance(data, dict):
+            return data
+        _LOGGER.debug(f"Light jump of {area_id} not recorded (status {status})")
+        return None
+
     def _transform_cloud_to_local(
         self, cloud_rows: list[dict[str, Any]]
     ) -> dict[str, dict[str, Any]]:

@@ -8,8 +8,9 @@ Key responsibilities:
 - Register state change listeners for monitored entities
 - Filter events by domain and device class
 - Trigger coordinator updates for affected areas
-- Hand light changes of an area to the rule engine (manual turn-off, #49) and
-  to the cloud capture
+- Hand light changes of an area to the rule engine (manual turn-off, #49), to
+  the lux jump meter (TK-956) and to the cloud capture; illuminance readings
+  to the lux jump meter too
 - Handle listener lifecycle (start/stop)
 """
 
@@ -33,6 +34,7 @@ from .timeout_manager import TimeoutManager
 
 if TYPE_CHECKING:
     from ..coordinator import LinusBrainCoordinator
+    from .light_jump import LightJumpMeter
     from .light_learning import LightLearning
 
 # Type alias for JSON-like dictionaries (stats, debug info, etc.)
@@ -72,6 +74,9 @@ class EventListener:
         self.hass = hass
         self.coordinator = coordinator
         self.light_learning = light_learning
+        # Lux jump of Linus Brain's own turn-ons (TK-956), set by the setup
+        # only with the trust contract accepted
+        self.light_jump_meter: LightJumpMeter | None = None
         self._listeners: list[Callable[[], None]] = []
         self._last_update_times: dict[str, float] = {}
 
@@ -131,6 +136,21 @@ class EventListener:
                 )
 
         return device_class in MONITORED_DEVICE_CLASSES
+
+    def _is_illuminance(self, entity_id: str, state: State) -> bool:
+        """Tell whether a sensor gives illuminance (state, then registry)."""
+        if split_entity_id(entity_id)[0] != "sensor":
+            return False
+        device_class = state.attributes.get(
+            "original_device_class"
+        ) or state.attributes.get("device_class")
+        if not device_class:
+            from homeassistant.helpers import entity_registry as er
+
+            entry = er.async_get(self.hass).async_get(entity_id)
+            if entry:
+                device_class = entry.original_device_class or entry.device_class
+        return device_class == "illuminance"
 
     async def _deferred_area_update(self, area: str) -> None:
         """
@@ -272,6 +292,13 @@ class EventListener:
             )
             return
 
+        # Every illuminance reading reaches the lux jump meter, before the
+        # debounce (which would drop the readings that measure the jump)
+        if self.light_jump_meter is not None and self._is_illuminance(
+            entity_id, new_state
+        ):
+            self.light_jump_meter.illuminance_changed(area)
+
         if self._should_debounce(area, entity_id, new_state):
             _LOGGER.debug(f"Debouncing update for area {area} from {entity_id}")
             return
@@ -358,6 +385,10 @@ class EventListener:
             entity_id, area_id, new_state, old_state, context
         ):
             self.coordinator.async_update_listeners()
+        if self.light_jump_meter is not None:
+            self.light_jump_meter.light_changed(
+                entity_id, area_id, new_state, old_state, context
+            )
         if self.light_learning:
             await self.light_learning.capture_light_action(
                 entity_id, new_state, old_state, context

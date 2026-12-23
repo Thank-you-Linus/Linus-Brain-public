@@ -3,7 +3,7 @@
     "step": {
       "consent": {
         "title": "Trust contract",
-        "description": "Before installing Linus Brain, please read the Trust contract: [{contract_site}/en/linus-brain-trust-contract/]({contract_site}/en/linus-brain-trust-contract/) (Version {contract_version}).\n\nIn summary, Linus Brain sends the following data to the Linus cloud:\n- an installation identifier derived from your Home Assistant `core.uuid`, and the cloud instance associated with it;\n- your manual actions on lights (entity_id, area name, states before and after, brightness, color);\n- the environmental context (ambient illuminance, sun elevation, time, day);\n- the presence and activity of each area;\n- activity times (last activity of the instance).",
+        "description": "Before installing Linus Brain, please read the Trust contract: [{contract_site}/en/linus-brain-trust-contract/]({contract_site}/en/linus-brain-trust-contract/) (Version {contract_version}).\n\nIn summary, Linus Brain sends the following data to the Linus cloud:\n- an installation identifier derived from your Home Assistant `core.uuid`, and the cloud instance associated with it;\n- your manual actions on lights (entity_id, area name, states before and after, brightness, color);\n- the environmental context (ambient illuminance, sun elevation, time, day);\n- the brightness rise measured when Linus Brain itself turns on the lights of an area (area id, value in lux);\n- the presence and activity of each area;\n- activity times (last activity of the instance).",
         "data": {
           "accept_contract": "I have read and accept the Trust contract (Version {contract_version})"
         },
@@ -13,7 +13,7 @@
       },
       "reauth_confirm": {
         "title": "Trust contract",
-        "description": "Linus Brain sends nothing to the cloud until you accept the Trust contract (Version {contract_version}). Please read it: [{contract_site}/en/linus-brain-trust-contract/]({contract_site}/en/linus-brain-trust-contract/) (Version {contract_version}).\n\nIn summary, Linus Brain sends the following data to the Linus cloud:\n- an installation identifier derived from your Home Assistant `core.uuid`, and the cloud instance associated with it;\n- your manual actions on lights (entity_id, area name, states before and after, brightness, color);\n- the environmental context (ambient illuminance, sun elevation, time, day);\n- the presence and activity of each area;\n- activity times (last activity of the instance).",
+        "description": "Linus Brain sends nothing to the cloud until you accept the Trust contract (Version {contract_version}). Please read it: [{contract_site}/en/linus-brain-trust-contract/]({contract_site}/en/linus-brain-trust-contract/) (Version {contract_version}).\n\nIn summary, Linus Brain sends the following data to the Linus cloud:\n- an installation identifier derived from your Home Assistant `core.uuid`, and the cloud instance associated with it;\n- your manual actions on lights (entity_id, area name, states before and after, brightness, color);\n- the environmental context (ambient illuminance, sun elevation, time, day);\n- the brightness rise measured when Linus Brain itself turns on the lights of an area (area id, value in lux);\n- the presence and activity of each area;\n- activity times (last activity of the instance).",
         "data": {
           "accept_contract": "I have read and accept the Trust contract (Version {contract_version})"
         },
