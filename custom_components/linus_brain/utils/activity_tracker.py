@@ -410,9 +410,9 @@ class ActivityTracker:
                                     # Update activity state
                                     old_activity = state.get("activity")
                                     state["activity"] = activity_id
-                                    state["activity_start"] = state.get(
-                                        "threshold_start", now
-                                    )
+                                    # Entered when the threshold started (read
+                                    # before it was cleared above)
+                                    state["activity_start"] = threshold_start
                                     if old_activity != activity_id:
                                         _LOGGER.info(
                                             f"[TRANSITION] {area_id}: {old_activity} → {activity_id} (threshold met)"

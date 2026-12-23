@@ -12,7 +12,7 @@ Tests the area management logic including:
 import asyncio
 import copy
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
@@ -1192,6 +1192,9 @@ def make_engine(area_manager, hass, monkeypatch):
         tracker.async_initialize = AsyncMock()
         tracker.async_evaluate_activity = AsyncMock(return_value="movement")
         tracker.get_activity = MagicMock(return_value="movement")
+        # No entry date: the once-per-entry guard of #43 stays out of these
+        # tests (test_manual_light_off.py covers it), unless a test sets one
+        tracker.get_activity_start = MagicMock(return_value=None)
         tracker._activities = {}
         storage = MagicMock()
         storage.get_assignments = MagicMock(
@@ -1789,12 +1792,12 @@ class TestOccupiedBrightness:
     async def test_entering_occupied_in_the_dark_turns_on(
         self, make_engine, area_manager, hass, freezer
     ):
-        """The turn-on side of the entry: like movement, it ignores a manual off.
+        """The turn-on side of the entry: like movement, it runs once per entry.
 
-        Lights turned off by hand during movement, then the area turns occupied
-        in the dark: the lights go back on at 100 %, then again at each presence
-        event past the 30 s cooldown. The cloud app already did this; respecting
-        a manual off or dimming is TK-943 (issues #49 and #43), not #46.
+        Lights turned off during movement (not through the event bus here, so
+        no suspension of #49), then the area turns occupied in the dark: the
+        lights go back on at 100 %, once. A presence event past the 30 s
+        cooldown no longer replays it (#43, TK-943).
         """
         engine = make_engine("living_room")
         room = _Room(area_manager, hass, lux=1)
@@ -1805,6 +1808,7 @@ class TestOccupiedBrightness:
         tracker = engine.activity_tracker
         tracker.get_activity.return_value = "occupied"
         tracker.async_evaluate_activity.return_value = "occupied"
+        tracker.get_activity_start.return_value = datetime.now().astimezone()
         await engine._async_evaluate_and_execute("living_room")
         assert room.calls == ["light.turn_on"]
 
@@ -1815,8 +1819,8 @@ class TestOccupiedBrightness:
         assert room.calls == ["light.turn_on"]
 
         freezer.tick(timedelta(seconds=25))
-        await engine._async_evaluate_and_execute("living_room")
-        assert room.calls == ["light.turn_on", "light.turn_on"]
+        await engine._async_evaluate_and_execute("living_room")  # same entry
+        assert room.calls == ["light.turn_on"]
 
     async def test_daylight_stays_off_then_dusk_turns_on(
         self, occupied_engine, area_manager, hass, freezer

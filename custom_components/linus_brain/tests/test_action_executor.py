@@ -1,10 +1,11 @@
-"""Unit tests for ActionExecutor: which lights a brightness step reaches (issue #42)."""
+"""Unit tests for ActionExecutor: brightness steps (#42) and own contexts (#49 prep)."""
 
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from homeassistant.core import State
+from homeassistant.core import Context, State
 
+from ..utils import action_executor
 from ..utils.action_executor import ActionExecutor
 
 DIMMABLE = "light.spot"
@@ -276,3 +277,64 @@ async def test_positive_step_ignores_the_floor(hass):
     )
 
     assert _sent(hass) == [WEAK]
+
+
+# --- Own contexts (preparation of #49, TK-942) --------------------------------
+
+
+def _turn_off():
+    return {"service": "light.turn_off", "domain": "light", "area": "current"}
+
+
+async def test_each_service_call_carries_a_context_of_its_own(hass):
+    executor = _executor(hass, [DIMMABLE])
+
+    await executor.execute_actions([_turn_off()], "area")
+    await executor.execute_actions([_turn_off()], "area")
+
+    first, second = (
+        c.kwargs["context"] for c in hass.services.async_call.call_args_list
+    )
+    assert isinstance(first, Context) and isinstance(second, Context)
+    assert first.id != second.id
+    assert first.user_id is None and first.parent_id is None
+    assert executor.is_own_context(first) and executor.is_own_context(second)
+
+
+async def test_a_change_caused_by_the_call_is_recognised_by_its_parent(hass):
+    executor = _executor(hass, [DIMMABLE])
+    await executor.execute_actions([_turn_off()], "area")
+    own = hass.services.async_call.call_args.kwargs["context"]
+
+    # A group fanning out to its members, or a script, passes it as parent
+    assert executor.is_own_context(Context(parent_id=own.id))
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        Context(user_id="user-1"),
+        Context(parent_id=Context().id),
+        Context(),
+        None,
+    ],
+    ids=["user", "foreign_parent", "no_user_no_parent", "none"],
+)
+async def test_an_external_change_is_not_recognised(hass, context):
+    executor = _executor(hass, [DIMMABLE])
+    await executor.execute_actions([_turn_off()], "area")
+
+    assert executor.is_own_context(context) is False
+
+
+async def test_only_the_last_contexts_are_remembered(hass, monkeypatch):
+    monkeypatch.setattr(action_executor, "OWN_CONTEXTS_MAX_ENTRIES", 2)
+    executor = _executor(hass, [DIMMABLE])
+    for _ in range(3):
+        await executor.execute_actions([_turn_off()], "area")
+
+    oldest, *latest = (
+        c.kwargs["context"] for c in hass.services.async_call.call_args_list
+    )
+    assert executor.is_own_context(oldest) is False
+    assert all(executor.is_own_context(c) for c in latest)

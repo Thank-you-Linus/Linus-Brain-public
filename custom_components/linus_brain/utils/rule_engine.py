@@ -7,6 +7,8 @@ Orchestrates local automation with app-based architecture:
 - Condition evaluation
 - Action execution
 - Cooldown protection
+- Enter actions run once per entry of an activity (issue #43)
+- A light turned off by hand suspends the area until it is empty (issue #49)
 - Offline-first architecture
 """
 
@@ -15,7 +17,15 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.core import (
+    Context,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.helpers import area_registry
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
@@ -92,6 +102,14 @@ class RuleEngine:
         # Entry into a transition state whose actions already ran (once per entry)
         # Format: {area_id: activity_start}
         self._transition_runs: dict[str, datetime] = {}
+
+        # Last enter actions run in an activity that is not a transition state
+        # (issue #43): its entry and its actions. A reading or an event that
+        # changes nothing replays them no more, and neither does an activity of
+        # the same presence (movement then occupied) with the same actions.
+        # Forgotten when the area goes through empty or a transition state.
+        # Format: {area_id: (activity_start, actions)}
+        self._enter_runs: dict[str, tuple[datetime, list[dict[str, Any]]]] = {}
 
         # Environmental state tracking for transition detection
         # Format: {area_id: {"is_dark": bool}}
@@ -616,6 +634,13 @@ class RuleEngine:
             f"{env_count} environmental = {len(all_entities)} total entities"
         )
 
+    def forget_entry(self, area_id: str) -> None:
+        """Forget that the area's entry actions ran for the current presence.
+
+        The next evaluation plays them again (the area's switch turned back on).
+        """
+        self._enter_runs.pop(area_id, None)
+
     async def disable_area(self, area_id: str) -> None:
         """
         Disable automation for an area.
@@ -631,9 +656,82 @@ class RuleEngine:
 
         self._listeners.pop(area_id, None)
         self._previous_env_state.pop(area_id, None)
+        self._enter_runs.pop(area_id, None)
         self._cancel_exit_action_timeout(area_id)
 
         _LOGGER.info(f"Disabled automation for area: {area_id}")
+
+    @callback
+    def handle_light_change(
+        self,
+        entity_id: str,
+        area_id: str,
+        new_state: State,
+        old_state: State | None,
+        context: Context | None,
+    ) -> bool:
+        """
+        Suspend an area whose light was turned off by someone else (issue #49).
+
+        A light of an occupied area going from on to off suspends the automatic
+        turn-on and dimming of the whole area until it is empty, unless Linus
+        Brain made the change: its own Context, as id or parent. Home Assistant
+        keeps that Context on a light an integration reports up to
+        CONTEXT_RECENT_TIME_SECONDS (5 s) after the call; a report later than
+        that carries a fresh Context and counts as external (no time guard,
+        decision of Julien, 2026-12-22). A group (a light whose state lists its
+        members) never decides: Linus Dashboard's group recomputes its state
+        with a fresh Context after Linus Brain turns its members off. A group
+        turned off by hand passes the caller's Context to its members: the area
+        is suspended once, by the first of them.
+
+        Args:
+            entity_id: The light entity ID
+            area_id: The area the light belongs to
+            new_state: New state of the light
+            old_state: Previous state of the light (may be None)
+            context: Context of the state change event
+
+        Returns:
+            True if this change suspended the area
+        """
+        if old_state is None or old_state.state != STATE_ON:
+            return False
+        if new_state.state != STATE_OFF:
+            return False
+        if new_state.attributes.get("entity_id"):
+            # A group: its members decide. One turned off by hand passes the
+            # caller's Context to its members; one that follows its members
+            # (Linus Dashboard's group, never called by Linus Brain when all its
+            # members are targeted) writes its state with a fresh Context
+            return False
+        if not self.area_manager or not self.activity_tracker:
+            return False
+        if self._manual_off_suspended(area_id):
+            return False
+        app_id = self._assignments.get(area_id, {}).get("app_id")
+        if not app_id or not self._feature_switch_on(area_id, app_id):
+            return False
+        if self.activity_tracker.get_activity(area_id) == ACTIVITY_EMPTY:
+            return False
+        if self.action_executor.is_own_context(context):
+            return False
+
+        self.area_manager.suspend_manual_off(area_id)
+        # A brightness turn-off waiting for its delay has nothing left to do
+        self._cancel_exit_action_timeout(area_id)
+        _LOGGER.info(
+            f"{entity_id} turned off by hand in {area_id}: automatic lighting "
+            f"suspended until the area is empty"
+        )
+        return True
+
+    def _manual_off_suspended(self, area_id: str) -> bool:
+        """Tell whether a manual turn-off suspends the area (issue #49)."""
+        return (
+            self.area_manager is not None
+            and self.area_manager.is_manual_off_suspended(area_id) is True
+        )
 
     @callback
     def _async_state_change_handler(self, event: Event[EventStateChangedData]) -> None:
@@ -846,6 +944,22 @@ class RuleEngine:
             self._self_correction_due.discard(area_id)
             if self.area_manager:
                 self.area_manager.release_bright_off_suspension(area_id)
+                self.area_manager.release_manual_off_suspension(area_id)
+
+        if current_activity == ACTIVITY_EMPTY or self._is_transition_state(
+            current_activity
+        ):
+            # The presence is over or fading: the next activity enters anew
+            self._enter_runs.pop(area_id, None)
+
+        if current_activity != ACTIVITY_EMPTY and self._manual_off_suspended(area_id):
+            # A light turned off by hand: no turn-on, dimming nor brightness
+            # turn-off until the area is empty, whose action still runs (#49)
+            _LOGGER.debug(
+                f"Rule {area_id}:{current_activity} skipped: suspended by a manual "
+                f"turn-off until the area is empty"
+            )
+            return
 
         assignment = self._assignments[area_id]
         app_id = assignment.get("app_id")
@@ -914,6 +1028,28 @@ class RuleEngine:
                     )
                     return
 
+                # Any other activity also acts once per entry (issue #43): a
+                # reading, a motion or a condition that changes nothing would
+                # override a manual dim. Only an environmental transition (dark
+                # again, the self-correction of #4) runs them again
+                entry = (
+                    self.activity_tracker.get_activity_start(area_id)
+                    if transition_entry is None
+                    else None
+                )
+                previous_run = self._enter_runs.get(area_id)
+                if (
+                    not is_environmental
+                    and entry is not None
+                    and previous_run is not None
+                    and (previous_run[0] == entry or previous_run[1] == actions)
+                ):
+                    _LOGGER.debug(
+                        f"Rule {area_id}:{current_activity} already ran for this "
+                        f"presence, skipping"
+                    )
+                    return
+
                 # SPECIAL CASE: Bypass cooldown when leaving a transition state (inactive)
                 # This ensures lights turn on when movement is re-detected after inactivity
                 bypass_cooldown = (
@@ -954,6 +1090,8 @@ class RuleEngine:
                 # Claimed before the await: an evaluation can start during the service call
                 if transition_entry is not None:
                     self._transition_runs[area_id] = transition_entry
+                if entry is not None:
+                    self._enter_runs[area_id] = (entry, actions)
 
                 success = False
                 try:
@@ -967,6 +1105,17 @@ class RuleEngine:
                     # A self-correction that failed or was cancelled is still due
                     if self_correction and not success:
                         self._self_correction_due.add(area_id)
+                    # An entry whose actions failed or were cancelled did not run:
+                    # back to the run it replaced, if any
+                    if (
+                        not success
+                        and entry is not None
+                        and self._enter_runs.get(area_id) == (entry, actions)
+                    ):
+                        if previous_run is not None:
+                            self._enter_runs[area_id] = previous_run
+                        else:
+                            del self._enter_runs[area_id]
 
                 if success:
                     self._stats["successful_executions"] += 1
@@ -1348,6 +1497,8 @@ class RuleEngine:
           one has an exit in movement, occupied and inactive, issue #46): a
           turn-off there would leave the room dark, since no turn-on for
           darkness exists in that activity to correct it;
+        - a light turned off by hand suspends the area (#49): a light turned
+          back on by hand during the suspension stays on;
         - every light of the area already off (turned off by hand): nothing to
           turn off, and a turn-off marked for a reading that judges it would
           let a later dark reading suspend the area wrongly;
@@ -1373,6 +1524,9 @@ class RuleEngine:
             return f"no exit in {activity}"
         if not self.area_manager:
             return "run"
+        if self._manual_off_suspended(area_id):
+            # A light turned back on by hand during the suspension stays on (#49)
+            return "manual turn-off"
         if not self.area_manager.area_light_is_on(area_id):
             return "lights already off"
 

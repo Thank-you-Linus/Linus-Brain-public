@@ -345,6 +345,7 @@ class LinusBrainFeatureSwitch(RestoreEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the feature on and evaluate rules immediately."""
+        was_on = self._attr_is_on
         self._attr_is_on = True
         self.async_write_ha_state()
         _LOGGER.info(f"Feature {self._feature_id} ENABLED for area {self._area_id}")
@@ -358,6 +359,10 @@ class LinusBrainFeatureSwitch(RestoreEntity, SwitchEntity):
             .get("rule_engine")
         )
         if rule_engine:
+            if not was_on:
+                # A reactivation plays the entry actions again, even during the
+                # presence that already ran them (once per entry, #43)
+                rule_engine.forget_entry(self._area_id)
             _LOGGER.info(
                 f"Triggering immediate rule evaluation for {self._area_id} after enabling {self._feature_id}"
             )

@@ -617,6 +617,9 @@ class LinusAreaContextSensor(CoordinatorEntity, SensorEntity):
             # Delay before brightness turns the lights off (issue #50: from the cloud)
             "exit_delay_seconds": area_state.get("exit_delay_seconds"),
             "bright_off_suspended": area_state.get("bright_off_suspended", False),
+            # A light turned off by hand: no automatic turn-on nor dimming until
+            # the area is empty (issue #49)
+            "manual_off_suspended": area_state.get("manual_off_suspended", False),
             # Presence detection (backward compatibility - prefer binary_sensor for new templates)
             "active_presence_entities": active_presence_entities,
             # Automation context

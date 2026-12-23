@@ -228,6 +228,9 @@ class AreaManager:
         self._lux_dark: dict[str, bool] = {}
         # Areas where brightness no longer turns the lights off until the area is empty
         self._bright_off_suspended: set[str] = set()
+        # Areas where a light turned off by someone else than Linus Brain stops
+        # the automatic turn-on and dimming until the area is empty (issue #49)
+        self._manual_off_suspended: set[str] = set()
 
     def _autolight_app(self) -> dict[str, Any] | None:
         """The automatic lighting app as stored (cloud, cache or fallback), if any.
@@ -251,6 +254,18 @@ class AreaManager:
     def is_bright_off_suspended(self, area_id: str) -> bool:
         """Tell whether brightness is currently barred from turning the lights off."""
         return area_id in self._bright_off_suspended
+
+    def suspend_manual_off(self, area_id: str) -> None:
+        """Stop turning the area's lights on or dimming them until it is empty."""
+        self._manual_off_suspended.add(area_id)
+
+    def release_manual_off_suspension(self, area_id: str) -> None:
+        """Let automatic lighting act on the area again (the area is empty)."""
+        self._manual_off_suspended.discard(area_id)
+
+    def is_manual_off_suspended(self, area_id: str) -> bool:
+        """Tell whether a manual turn-off currently suspends the area's lighting."""
+        return area_id in self._manual_off_suspended
 
     def area_light_is_on(self, area_id: str) -> bool:
         """
@@ -1074,6 +1089,8 @@ class AreaManager:
         - exit_delay_seconds: the delay before brightness turns the lights off, as
           the automatic lighting app gives it (default ENVIRONMENTAL_EXIT_DELAY_SECONDS)
         - bright_off_suspended: brightness no longer turns the lights off
+        - manual_off_suspended: a light turned off by hand stops automatic
+          turn-on and dimming until the area is empty
 
         The darkness threshold comes from get_dark_threshold.
 
@@ -1162,6 +1179,7 @@ class AreaManager:
             "bright_threshold": bright_threshold,
             "exit_delay_seconds": exit_delay,
             "bright_off_suspended": area_id in self._bright_off_suspended,
+            "manual_off_suspended": area_id in self._manual_off_suspended,
         }
 
     def get_area_temperature(self, area_id: str) -> float | None:

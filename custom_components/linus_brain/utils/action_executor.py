@@ -3,20 +3,30 @@ Action executor for automation rules.
 
 Executes Home Assistant service calls when rule conditions are met.
 Supports light control, scene activation, and generic service calls.
+
+Key responsibilities:
+- Resolve generic selectors and call Home Assistant services
+- Pass a Context it creates to every service call and remember its id, so a
+  later state change caused by Linus Brain can be told apart from an external
+  one (is_own_context)
 """
 
 import logging
+from collections import OrderedDict
 from typing import Any
 
 from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode
 from homeassistant.const import ATTR_ENTITY_ID
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
 from .entity_resolver import EntityResolver
 from .state_validator import is_state_valid
 
 _LOGGER = logging.getLogger(__name__)
+
+# Bound of the remembered contexts: oldest ids are forgotten first
+OWN_CONTEXTS_MAX_ENTRIES = 256
 
 
 class ActionExecutor:
@@ -39,6 +49,37 @@ class ActionExecutor:
         """
         self.hass = hass
         self.entity_resolver = entity_resolver
+        self._own_context_ids: OrderedDict[str, None] = OrderedDict()
+
+    def _new_context(self) -> Context:
+        """Create a Context for a service call of Linus Brain and remember it."""
+        context = Context()
+        self._own_context_ids[context.id] = None
+        while len(self._own_context_ids) > OWN_CONTEXTS_MAX_ENTRIES:
+            self._own_context_ids.popitem(last=False)
+        return context
+
+    def is_own_context(self, context: Context | None) -> bool:
+        """
+        Tell whether a state change was caused by one of Linus Brain's calls.
+
+        A change made directly by the call carries its context id; a change
+        made further down (a group fanning out to its members, a script)
+        carries it as parent_id. Only the last OWN_CONTEXTS_MAX_ENTRIES calls
+        are remembered.
+
+        Args:
+            context: Context of the state change event
+
+        Returns:
+            True if context.id or context.parent_id is one of Linus Brain's
+        """
+        if context is None:
+            return False
+        return (
+            context.id in self._own_context_ids
+            or context.parent_id in self._own_context_ids
+        )
 
     async def execute_actions(
         self,
@@ -108,7 +149,9 @@ class ActionExecutor:
 
         domain, service_name = self._parse_service(service)
 
-        service_data = action.get("data", {})
+        # A copy: the action is the stored app's own dict (shallow copy in
+        # _resolve_action), so writing entity_id into it changed the app.
+        service_data = dict(action.get("data", {}))
         target = action.get("target", {})
 
         if target:
@@ -174,6 +217,7 @@ class ActionExecutor:
             service_name,
             service_data,
             blocking=True,
+            context=self._new_context(),
         )
 
     def _resolve_action(

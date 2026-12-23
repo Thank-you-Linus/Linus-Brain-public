@@ -42,6 +42,10 @@ def mock_activity_tracker():
     tracker.async_initialize = AsyncMock()
     tracker.async_evaluate_activity = AsyncMock(return_value="empty")
     tracker.get_activity = MagicMock(return_value="empty")
+    # No entry known: enter actions are not limited to one run per entry (issue
+    # #43, tested with a real ActivityTracker in test_manual_light_off.py); a
+    # bare MagicMock would make every activity one endless entry
+    tracker.get_activity_start = MagicMock(return_value=None)
     return tracker
 
 

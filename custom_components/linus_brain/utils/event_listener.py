@@ -8,6 +8,8 @@ Key responsibilities:
 - Register state change listeners for monitored entities
 - Filter events by domain and device class
 - Trigger coordinator updates for affected areas
+- Hand light changes of an area to the rule engine (manual turn-off, #49) and
+  to the cloud capture
 - Handle listener lifecycle (start/stop)
 """
 
@@ -330,11 +332,13 @@ class EventListener:
         """
         Handle a state change of a light of an area.
 
-        Single entry point of light changes. The event's Context is passed
-        whole: context.id, context.parent_id (the command that caused the
-        change, if any) and context.user_id (the user, if any). Telling Linus
-        Brain's own commands from external changes is left to the caller of
-        this hook (see ActionExecutor.is_own_context).
+        Single entry point of light changes. The rule engine decides first
+        whether a turn-off made by someone else suspends the area's automatic
+        lighting (issue #49, RuleEngine.handle_light_change, which tells Linus
+        Brain's own commands apart by their Context); the activity sensors are
+        refreshed when it does. The change then goes to the cloud capture, with
+        its Context passed whole: context.id, context.parent_id (the command
+        that caused the change, if any) and context.user_id (the user, if any).
 
         Args:
             entity_id: The light entity ID
@@ -349,6 +353,11 @@ class EventListener:
             f"(context={context.id}, parent={context.parent_id}, "
             f"user={context.user_id})"
         )
+        rule_engine = self.coordinator.rule_engine
+        if rule_engine is not None and rule_engine.handle_light_change(
+            entity_id, area_id, new_state, old_state, context
+        ):
+            self.coordinator.async_update_listeners()
         if self.light_learning:
             await self.light_learning.capture_light_action(
                 entity_id, new_state, old_state, context

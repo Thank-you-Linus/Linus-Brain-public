@@ -14,7 +14,8 @@ Key responsibilities:
 - Negative cases: a light with no area, a non-light entity, an attribute-only
   change and a change to an invalid state never reach it
 - A light change leaves the area activity, its pending timeout and the rule
-  engine exactly as they were
+  evaluations exactly as they were; with the automatic lighting switch on, a
+  turn-off by someone else only suspends the area (#49, test_manual_light_off.py)
 - The capture sends exactly the fields it defines, and nothing at all without
   consent
 """
@@ -332,6 +333,8 @@ class TestLightChangesLeaveTheAreaAlone:
         assert area_updates == []
         assert evaluations == []
         assert light_calls == []
+        # The automatic lighting switch is off here: no suspension either (#49)
+        assert rule_engine.area_manager.is_manual_off_suspended(AREA_ID) is False
         assert_no_unexpected_errors()
 
 
