@@ -145,6 +145,9 @@ Names as shown in English; `<area>` is the area's name.
 - **`<area>` Activity** (`activity`): the four activity levels above
 - **Automatic Lighting - `<area>`** (`feature_automatic_lighting`, switch): off by default, one per
   area with lights
+- **Automatic lighting brightness - `<area>`** (`turn_on_brightness`, number): the brightness the
+  lights turn on at, 1 to 100 %, 100 % by default, one per area with lights; lights already on
+  keep theirs
 - **Dark Threshold - `<area>`** (`dark_threshold`): the threshold applied — your setting, or 20 lx;
   not yet a threshold computed for your home
 

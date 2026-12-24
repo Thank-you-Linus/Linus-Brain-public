@@ -65,6 +65,11 @@
         "name": "Sync Now"
       }
     },
+    "number": {
+      "turn_on_brightness": {
+        "name": "Automatic lighting brightness - {area_name}"
+      }
+    },
     "sensor": {
       "last_sync": {
         "name": "Last Sync"

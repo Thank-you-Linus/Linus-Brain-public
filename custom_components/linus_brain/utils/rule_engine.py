@@ -33,6 +33,7 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     ACTIVITY_EMPTY,
     BRIGHT_OFF_SETTLE_SECONDS,
+    DEFAULT_TURN_ON_BRIGHTNESS_PCT,
     ENVIRONMENTAL_EXIT_DELAY_SECONDS,
 )
 from . import lighting_settings
@@ -1094,6 +1095,22 @@ class RuleEngine:
                 if entry is not None:
                     self._enter_runs[area_id] = (entry, actions)
 
+                # The lights turn on at the area's brightness, whatever the app's
+                # (issue public#5). The lights already on keep theirs, except
+                # on the entry back from a transition state, whose dim is Linus
+                # Brain's own, not a level chosen by hand. previous_activity stays
+                # until the next activity change: a dark transition later in the
+                # same presence leaves the lights on as they are. Automatic
+                # lighting only: another app keeps its actions as written
+                is_autolight = app_id == "automatic_lighting"
+                turn_on_brightness = None
+                if is_autolight:
+                    turn_on_brightness = (
+                        self.area_manager.get_turn_on_brightness(area_id)
+                        if self.area_manager is not None
+                        else DEFAULT_TURN_ON_BRIGHTNESS_PCT
+                    )
+
                 success = False
                 try:
                     success = await self.action_executor.execute_actions(
@@ -1101,6 +1118,12 @@ class RuleEngine:
                         area_id,
                         current_activity=current_activity,
                         previous_activity=previous_activity,
+                        turn_on_brightness_pct=turn_on_brightness,
+                        relight_lit_lights=(
+                            is_autolight
+                            and not is_environmental
+                            and self._is_transition_state(previous_activity)
+                        ),
                     )
                 finally:
                     # A self-correction that failed or was cancelled is still due

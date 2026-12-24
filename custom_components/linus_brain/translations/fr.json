@@ -65,6 +65,11 @@
         "name": "Synchroniser maintenant"
       }
     },
+    "number": {
+      "turn_on_brightness": {
+        "name": "Luminosité de la lumière automatique - {area_name}"
+      }
+    },
     "sensor": {
       "last_sync": {
         "name": "Dernière synchro"

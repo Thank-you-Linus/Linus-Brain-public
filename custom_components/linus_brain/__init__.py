@@ -52,7 +52,7 @@ from .utils.rule_engine import RuleEngine
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.BUTTON, Platform.SENSOR, Platform.SWITCH]
+PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SENSOR, Platform.SWITCH]
 
 
 async def async_migrate_device_areas(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -290,6 +290,16 @@ async def async_migrate_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> N
             ):
                 suffix = entity_entry.unique_id.replace("linus_brain_", "")
                 expected_name = f"linus_brain_{suffix}"
+            else:
+                continue
+
+        elif translation_key == "turn_on_brightness":
+            # Turn-on brightness settings: number.linus_brain_default_brightness_{area_id}
+            # The unique_id is the expected name: linus_brain_default_brightness_{area_id}
+            if entity_entry.unique_id and entity_entry.unique_id.startswith(
+                "linus_brain_default_brightness_"
+            ):
+                expected_name = entity_entry.unique_id
             else:
                 continue
 

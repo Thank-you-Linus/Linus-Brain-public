@@ -31,9 +31,16 @@ def mock_hass():
     hass = MagicMock()
     hass.states = MagicMock()
 
-    # By default, return a switch that's ON (feature enabled)
+    # By default, return a switch that's ON (feature enabled); the lights are off,
+    # since a turn-on leaves the lights already on as they are (TK-958)
     default_switch = create_switch_state("living_room", "automatic_lighting", True)
-    hass.states.get = MagicMock(return_value=default_switch)
+    hass.states.get = MagicMock(
+        side_effect=lambda entity_id: (
+            State(entity_id, "off")
+            if entity_id.startswith("light.")
+            else default_switch
+        )
+    )
 
     hass.services = MagicMock()
     hass.services.async_call = AsyncMock()
@@ -63,6 +70,7 @@ def mock_area_manager():
     manager.get_area_environmental_state = MagicMock(
         return_value={"is_dark": True, "illuminance": 5}
     )
+    manager.get_turn_on_brightness = MagicMock(return_value=100)  # Never set
     return manager
 
 

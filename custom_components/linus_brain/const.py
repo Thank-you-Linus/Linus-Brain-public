@@ -130,6 +130,14 @@ BRIGHT_OFF_SETTLE_SECONDS = 120
 # environmental_check_interval); turning off for brightness waits the app's exit delay instead
 DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL = 30
 
+# Brightness of the automatic turn-on, set per area by the user (issue public#5):
+# number.linus_brain_default_brightness_<area>. The local value alone decides,
+# whatever brightness the synced app holds; without a valid one, full brightness
+DEFAULT_TURN_ON_BRIGHTNESS_PCT = 100
+TURN_ON_BRIGHTNESS_MIN_PCT = 1
+TURN_ON_BRIGHTNESS_MAX_PCT = 100
+TURN_ON_BRIGHTNESS_STEP_PCT = 1
+
 # Cloud recovery (degraded mode -> nominal mode)
 RECOVERY_PROBE_INTERVAL = 60  # Interval (seconds) between cloud availability probes used to detect the return to nominal mode
 

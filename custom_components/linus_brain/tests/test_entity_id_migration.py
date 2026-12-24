@@ -70,6 +70,18 @@ def mock_entity_registry():
             "linus_brain_feature_automatic_lighting_salon",
             "feature_automatic_lighting",
         ),
+        # Turn-on brightness setting named from its device (TK-958)
+        MockEntityEntry(
+            "number.linus_brain_salon_luminosite_de_la_lumiere_automatique_salon",
+            "linus_brain_default_brightness_salon",
+            "turn_on_brightness",
+        ),
+        # Same key, a unique_id that is not the setting's: left as it is
+        MockEntityEntry(
+            "number.linus_brain_autre_reglage",
+            "linus_brain_other_setting",
+            "turn_on_brightness",
+        ),
     ]
 
     # Mock the async_entries_for_config_entry to return our mock entities
@@ -136,6 +148,7 @@ async def test_migration_renames_french_entities(hass, mock_entity_registry):
         "sensor.linus_brain_app_lumiere_automatique": "sensor.linus_brain_app_automatic_lighting",
         "button.linus_brain_synchroniser_maintenant": "button.linus_brain_sync",
         "switch.linus_brain_feature_lumiere_automatique_salon": "switch.linus_brain_feature_automatic_lighting_salon",
+        "number.linus_brain_salon_luminosite_de_la_lumiere_automatique_salon": "number.linus_brain_default_brightness_salon",
     }
 
     # Verify each expected migration occurred

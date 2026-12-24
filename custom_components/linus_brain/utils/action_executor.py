@@ -9,6 +9,8 @@ Key responsibilities:
 - Pass a Context it creates to every service call and remember its id, so a
   later state change caused by Linus Brain can be told apart from an external
   one (is_own_context)
+- Turn lights on at the brightness the caller gives (the area's setting, issue
+  public#5) instead of the app's, leaving the lights already on as they are
 """
 
 import logging
@@ -16,7 +18,7 @@ from collections import OrderedDict
 from typing import Any
 
 from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode
-from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.const import ATTR_ENTITY_ID, STATE_ON
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
@@ -106,6 +108,8 @@ class ActionExecutor:
         context_id: str | None = None,
         current_activity: str | None = None,
         previous_activity: str | None = None,
+        turn_on_brightness_pct: int | None = None,
+        relight_lit_lights: bool = False,
     ) -> bool:
         """
         Execute a list of actions.
@@ -116,6 +120,10 @@ class ActionExecutor:
             context_id: Optional context ID for tracking
             current_activity: Current activity for selective dimming
             previous_activity: Previous activity for transition detection
+            turn_on_brightness_pct: Brightness every turn-on of a light runs at
+                (see _is_turn_on), whatever the action's; None keeps the action
+            relight_lit_lights: With turn_on_brightness_pct, set the lights
+                already on to it too, instead of leaving them as they are
 
         Returns:
             True if all actions executed successfully
@@ -129,7 +137,12 @@ class ActionExecutor:
             try:
                 resolved_action = self._resolve_action(action, area_id)
                 await self._execute_single_action(
-                    resolved_action, context_id, current_activity, previous_activity
+                    resolved_action,
+                    context_id,
+                    current_activity,
+                    previous_activity,
+                    turn_on_brightness_pct,
+                    relight_lit_lights,
                 )
                 success_count += 1
 
@@ -145,6 +158,8 @@ class ActionExecutor:
         context_id: str | None = None,
         current_activity: str | None = None,
         previous_activity: str | None = None,
+        turn_on_brightness_pct: int | None = None,
+        relight_lit_lights: bool = False,
     ) -> None:
         """
         Execute a single action.
@@ -156,6 +171,8 @@ class ActionExecutor:
             context_id: Optional context ID
             current_activity: Current activity for selective dimming
             previous_activity: Previous activity for transition detection
+            turn_on_brightness_pct: See execute_actions
+            relight_lit_lights: See execute_actions
 
         Raises:
             HomeAssistantError: If action execution fails
@@ -200,6 +217,24 @@ class ActionExecutor:
             _LOGGER.debug(
                 f"Filtered entities: {len(filtered_entities)} in state '{required_state}'"
             )
+
+        # A turn-on runs at the area's brightness, whatever the app's (issue
+        # public#5), and leaves the lights already on as they are. A group is
+        # expanded first: its state is on as soon as one member is. An on/off
+        # light keeps the brightness, HA drops it (filter_turn_on_params)
+        if turn_on_brightness_pct is not None and self._is_turn_on(
+            domain, service_name, action, service_data
+        ):
+            if "entity_id" in service_data:
+                targets = self._expand_groups(service_data["entity_id"])
+                if not relight_lit_lights:
+                    targets = self._drop_lit(targets)
+                if not targets:
+                    _LOGGER.debug("Skipping turn-on: every light is already on")
+                    return
+                service_data["entity_id"] = targets
+            service_data.pop(ATTR_BRIGHTNESS, None)
+            service_data["brightness_pct"] = turn_on_brightness_pct
 
         # HA turns a negative step into a turn_off on an on/off light, on a light
         # at or below the step and on a light of unknown brightness. A group would
@@ -407,6 +442,46 @@ class ActionExecutor:
                 _LOGGER.debug(
                     f"Not dimming {entity_id}: brightness at or below the step"
                 )
+                continue
+            kept.append(entity_id)
+        return kept
+
+    @staticmethod
+    def _is_turn_on(
+        domain: str,
+        service_name: str,
+        action: dict[str, Any],
+        service_data: dict[str, Any],
+    ) -> bool:
+        """
+        Tell whether a call turns lights on at a brightness of its own.
+
+        A light.turn_on with no relative step and no state filter: a relative
+        step (dim by 10%) or a filter (only the lights already on) adjusts the
+        lights, it does not turn them on.
+        """
+        return (
+            domain == "light"
+            and service_name == "turn_on"
+            and "filter_entities_by_state" not in action
+            and not any(
+                key in service_data
+                for key in ("brightness_step", "brightness_step_pct")
+            )
+        )
+
+    def _drop_lit(self, entity_ids: list[str]) -> list[str]:
+        """
+        Remove the lights that are on.
+
+        A light whose state is unknown or unavailable stays: as before, the
+        turn-on is tried on it.
+        """
+        kept = []
+        for entity_id in entity_ids:
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state == STATE_ON:
+                _LOGGER.debug(f"Not turning on {entity_id}: already on")
                 continue
             kept.append(entity_id)
         return kept

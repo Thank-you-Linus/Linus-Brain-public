@@ -46,10 +46,13 @@ from ..const import (
     DEFAULT_DARK_THRESHOLD_LUX,
     DEFAULT_DARK_THRESHOLD_SUN_ELEVATION,
     DEFAULT_PRESENCE_DETECTION_CONFIG,
+    DEFAULT_TURN_ON_BRIGHTNESS_PCT,
     DOMAIN,
     ENVIRONMENTAL_EXIT_DELAY_SECONDS,
     MONITORED_DOMAINS,
     PRESENCE_DETECTION_DOMAINS,
+    TURN_ON_BRIGHTNESS_MAX_PCT,
+    TURN_ON_BRIGHTNESS_MIN_PCT,
 )
 from . import lighting_settings
 from .state_validator import is_state_valid
@@ -58,6 +61,25 @@ from .state_validator import is_state_valid
 JsonDict = dict[str, Any]
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def valid_turn_on_brightness(value: Any) -> int | None:
+    """
+    Read a turn-on brightness (%), or None when it cannot be used.
+
+    A number (or numeric text) between TURN_ON_BRIGHTNESS_MIN_PCT and
+    TURN_ON_BRIGHTNESS_MAX_PCT is rounded to a whole percent; anything else,
+    a boolean included, is None.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not TURN_ON_BRIGHTNESS_MIN_PCT <= number <= TURN_ON_BRIGHTNESS_MAX_PCT:
+        return None
+    return round(number)
 
 
 def _extract_domains_from_conditions(conditions: list) -> dict[str, set[str]]:
@@ -233,10 +255,33 @@ class AreaManager:
         # Areas where a light turned off by someone else than Linus Brain stops
         # the automatic turn-on and dimming until the area is empty (issue #49)
         self._manual_off_suspended: set[str] = set()
+        # Brightness of the automatic turn-on chosen per area (issue public#5),
+        # set by the area's number entity; an area without one turns on at
+        # DEFAULT_TURN_ON_BRIGHTNESS_PCT
+        self._turn_on_brightness: dict[str, int] = {}
         # The instance whose learned margins apply (TK-956): set by the setup
         # only with the trust contract accepted; None, the app's margin applies
         # in every area
         self.learned_margin_instance: Callable[[], str | None] | None = None
+
+    def set_turn_on_brightness(self, area_id: str, value: Any) -> int:
+        """
+        Remember the brightness the area's lights turn on at, and return it.
+
+        A value that is not a number between TURN_ON_BRIGHTNESS_MIN_PCT and
+        TURN_ON_BRIGHTNESS_MAX_PCT is forgotten: the area turns on at
+        DEFAULT_TURN_ON_BRIGHTNESS_PCT.
+        """
+        brightness = valid_turn_on_brightness(value)
+        if brightness is None:
+            self._turn_on_brightness.pop(area_id, None)
+            return DEFAULT_TURN_ON_BRIGHTNESS_PCT
+        self._turn_on_brightness[area_id] = brightness
+        return brightness
+
+    def get_turn_on_brightness(self, area_id: str) -> int:
+        """Brightness (%) the area's lights turn on at when lighting turns them on."""
+        return self._turn_on_brightness.get(area_id, DEFAULT_TURN_ON_BRIGHTNESS_PCT)
 
     def _autolight_app(self) -> dict[str, Any] | None:
         """The automatic lighting app as stored (cloud, cache or fallback), if any.
