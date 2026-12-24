@@ -11,6 +11,8 @@ encore disponible : [la promesse](https://github.com/Thank-you-Linus/Linus-Brain
 - 📊 **Activité par zone** : quatre niveaux d'activité (vide, inactive, mouvement, occupée), à
   partir de vos détecteurs de mouvement, de présence et de vos lecteurs multimédias
 - 💡 **Éclairage automatique** par zone, **désactivé par défaut**, à activer zone par zone
+- ✋ **Lumière éteinte à la main respectée** jusqu'à ce que la zone soit vide
+- 🎚️ **Luminosité d'allumage** réglable par zone
 - 🌗 **Seuil d'obscurité** réglable dans les options (20 lx par défaut)
 - 📈 **Diagnostics et synchro** pour suivre le fonctionnement
 - 🔌 **Fonctionnement sans cloud** : le suivi d'activité et l'éclairage continuent si le cloud

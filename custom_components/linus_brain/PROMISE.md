@@ -25,6 +25,19 @@ In brackets, the name of the Home Assistant entity concerned.
 - **Automatic lighting** (`feature_automatic_lighting`): turns the lights of an area on at movement
   when it is dark, off when the area empties. **Off by default**: one switch per area with lights,
   to turn on area by area.
+- **A light switched off by hand is respected** (`activity`): when a light of an area that is not
+  empty is switched off by something other than Linus Brain (smart switch or remote, the maker's app,
+  Linus Dashboard, a voice assistant, one of your automations), automatic lighting no longer turns the
+  area's lights back on, dims them or turns them off for brightness, until the area is empty. A bulb
+  whose wall switch cuts its power becomes "unavailable" and does not count. A light switched off by
+  Linus Brain itself does not count, unless it reports being off more than 5 seconds after the command
+  (some slow lights): it then counts as switched off by hand. The activity entity shows whether the
+  area is in this case ("manual_off_suspended" attribute).
+- **Turn-on brightness per area** (`turn_on_brightness`): one setting per area with lights, 1 to
+  100 % (100 % by default), kept after a restart. Every automatic turn-on of the area's lights uses
+  this value. Lights already on keep their brightness, except when the area comes back from the
+  inactive activity (whose dim is Linus Brain's own): every light of the area that is on then goes
+  back to this value.
 - **Darkness threshold** (`dark_threshold`): below this light level, an area with an illuminance
   sensor is considered dark. 20 lx by default; you can change it in the integration options ("Dark
   Lux Threshold"), and your value is the one automatic lighting uses. While a light of the area is
@@ -77,5 +90,5 @@ These features are **not available yet**. They are not promised for any given da
   itself for each of your areas. Today, the only darkness threshold specific to your installation is
   the one you set in the options (the brightness margin is learned per area, see above).
 - **Rules inferred from your habits**: automations suggested from what your home actually does.
-- **Taking your manual light changes into account**: when you turn a light back on or adjust it by
-  hand, Linus Brain does not take it into account yet.
+- **Rules learned from your manual changes**: Linus Brain draws no rule yet from what you do by hand
+  with your lights; switching a light off by hand suspends the area's automatic lighting (see above).

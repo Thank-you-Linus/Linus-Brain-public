@@ -22,6 +22,10 @@ Les fonctions ci-dessous sont **disponibles dès le jour 1** ; le détail de cha
 - 💡 **Éclairage automatique** : allume les lumières d'une zone au mouvement quand il fait sombre,
   les éteint quand la zone se vide. **Désactivé par défaut** : un interrupteur par zone équipée de
   lumières, à activer zone par zone.
+- ✋ **Lumière éteinte à la main respectée** : une lumière éteinte par autre chose que Linus Brain dans
+  une zone qui n'est pas vide reste éteinte jusqu'à ce que la zone soit vide.
+- 🎚️ **Luminosité d'allumage par zone** : réglable de 1 à 100 % (100 % par défaut) ; chaque allumage
+  automatique de la zone se fait à cette valeur.
 - 🌗 **Seuil d'obscurité** : 20 lx par défaut, réglable dans les options de l'intégration (« Seuil
   de luminosité pour obscurité ») ; c'est votre valeur que l'éclairage automatique utilise. Avec
   l'option « Utiliser l'élévation solaire » (activée par défaut), une zone est aussi sombre quand le
@@ -40,8 +44,9 @@ chaque zone sans désigner d'entité.
 **Après 4 semaines de données**, aucune fonction ne change aujourd'hui : Linus Brain fait au bout
 de la phase d'apprentissage exactement ce qu'il fait le premier jour.
 
-**Pas encore disponible** (aucune date promise) : seuils calculés pour votre foyer, règles déduites
-de vos habitudes, prise en compte de vos gestes manuels sur les lumières.
+**Pas encore disponible** (aucune date promise) : seuil d'obscurité calculé pour votre foyer, règles
+déduites de vos habitudes, règles apprises de vos gestes manuels (aujourd'hui, l'extinction à la main
+suspend seulement l'éclairage automatique de la zone).
 
 > Les entités groupe « mécaniques » (détection de présence par zone, groupe de toutes les lumières
 > d'une zone) ne sont plus fournies par Brain : [Linus Dashboard](https://github.com/Thank-you-Linus/Linus-Dashboard)

@@ -358,7 +358,7 @@ class TestPromiseMatchesCode:
             self._document(language), self.AVAILABLE_SECTIONS[language]
         )
         lines = [line for line in section.splitlines() if line.startswith("- ")]
-        assert len(lines) == 5
+        assert len(lines) == 7
         for line in lines:
             cited = re.findall(r"`([^`]+)`", line)
             assert cited, f"no translation_key cited in: {line}"

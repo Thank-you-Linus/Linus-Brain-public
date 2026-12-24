@@ -21,15 +21,18 @@ Everything below is **available from day 1**; each feature is detailed in
 3. **Receives from the Linus cloud** the activity definitions and the shared automatic lighting app
    (its rules and actions). These are the same for every home; they are not learned from yours.
 4. **Runs automatic lighting** in the areas where you turned it on: lights on at movement when the
-   area is dark, off when the area empties.
-5. **Keeps working without the cloud**: activity tracking, automatic lighting and the per-area
+   area is dark, off when the area empties, at the turn-on brightness you set per area.
+5. **Respects a light you switch off by hand**: in an area that is not empty, it stays off until the
+   area is empty.
+6. **Keeps working without the cloud**: activity tracking, automatic lighting and the per-area
    switches run on local data, and everything resumes by itself when the cloud is back.
 
 **After 4 weeks of data**, no feature changes today: at the end of the learning phase Linus Brain
 does exactly what it does on the first day.
 
-**Not available yet** (no date promised): thresholds computed for your home, rules inferred from
-your habits, taking your manual light changes into account.
+**Not available yet** (no date promised): a darkness threshold computed for your home, rules
+inferred from your habits, rules learned from your manual changes (today switching a light off by hand
+only suspends the area's automatic lighting).
 
 ---
 
@@ -147,7 +150,8 @@ Names as shown in English; `<area>` is the area's name.
   area with lights
 - **Automatic lighting brightness - `<area>`** (`turn_on_brightness`, number): the brightness the
   lights turn on at, 1 to 100 %, 100 % by default, one per area with lights; lights already on
-  keep theirs
+  keep theirs, except when the area comes back from inactive: every light on then goes back to this
+  value
 - **Dark Threshold - `<area>`** (`dark_threshold`): the threshold applied — your setting, or 20 lx;
   not yet a threshold computed for your home
 
@@ -161,7 +165,7 @@ Names as shown in English; `<area>` is the area's name.
 | `media_player`  | *(any, while `playing`)*                 | Activity per area                         |
 | `sensor`        | `illuminance`                            | Darkness of the area                      |
 | `sensor`        | `temperature`, `humidity`                | Environment of the area                   |
-| `light`         | *(any)*                                  | Automatic lighting; your manual changes are not taken into account yet |
+| `light`         | *(any)*                                  | Automatic lighting; a light switched off by hand suspends it until the area is empty |
 
 **Note**: Entities must be assigned to an area in Home Assistant to be monitored.
 

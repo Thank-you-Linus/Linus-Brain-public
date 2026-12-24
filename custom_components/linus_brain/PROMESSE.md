@@ -28,6 +28,20 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
 - **Éclairage automatique** (`feature_automatic_lighting`) : allume les lumières d'une zone au
   mouvement quand il fait sombre, les éteint quand la zone se vide. **Désactivé par défaut** : un
   interrupteur par zone équipée de lumières, à activer zone par zone.
+- **Lumière éteinte à la main respectée** (`activity`) : quand une lumière d'une zone qui n'est pas
+  vide est éteinte par autre chose que Linus Brain (interrupteur ou télécommande connectés, application
+  du fabricant, Linus Dashboard, assistant vocal, une de vos automatisations), l'éclairage automatique
+  de la zone ne rallume plus ses lumières, ne les baisse plus et ne les éteint plus pour la luminosité,
+  jusqu'à ce que la zone soit vide. Une ampoule dont l'interrupteur mural coupe le courant devient
+  « indisponible » : elle ne compte pas. Une lumière éteinte par Linus Brain lui-même ne compte pas,
+  sauf si elle signale son extinction plus de 5 secondes après la commande (certaines lumières
+  lentes) : elle compte alors comme éteinte à la main. L'entité d'activité indique si la zone est dans
+  ce cas (attribut « manual_off_suspended »).
+- **Luminosité d'allumage par zone** (`turn_on_brightness`) : un réglage par zone équipée de
+  lumières, de 1 à 100 % (100 % par défaut), gardé après un redémarrage. Chaque allumage automatique
+  des lumières de la zone se fait à cette valeur. Les lumières déjà allumées gardent leur luminosité,
+  sauf au retour de l'activité inactive (dont la baisse vient de Linus Brain) : toutes les lumières
+  allumées de la zone repassent alors à cette valeur.
 - **Seuil d'obscurité** (`dark_threshold`) : en dessous de cette luminosité, une zone équipée d'un
   capteur de luminosité est considérée comme sombre. Par défaut 20 lx ; vous pouvez le changer dans
   les options de l'intégration (« Seuil de luminosité pour obscurité »), et c'est votre valeur que
@@ -88,5 +102,6 @@ Ces fonctions ne sont **pas encore disponibles**. Elles ne sont pas promises pou
   par zone, voir plus haut).
 - **Règles déduites de vos habitudes** : des automatisations proposées à partir de ce que fait
   réellement votre maison.
-- **Prise en compte de vos gestes manuels sur les lumières** : quand vous rallumez ou réglez une
-  lumière à la main, Linus Brain n'en tient pas encore compte.
+- **Règles apprises de vos gestes manuels** : Linus Brain ne tire encore aucune règle de ce que vous
+  faites à la main sur vos lumières ; l'extinction à la main suspend l'éclairage automatique de la
+  zone (voir plus haut).
