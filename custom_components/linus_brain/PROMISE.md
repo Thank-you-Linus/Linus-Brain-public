@@ -66,9 +66,10 @@ In brackets, the name of the Home Assistant entity concerned.
   or entering 'unavailable', such as a bulb on a wall switch). A turn-on by someone else is never measured, and a rise of the light level alone never
   counts as a turn-on (decided on 23 December 2026). From 5 such turn-ons, the margin of the area
   becomes 1.25 × the median of its last 20 rises, rounded up to 0.1 lx; until then, and in an area
-  without an illuminance sensor, the margin stays 130 lx. Only with the trust contract accepted: the
-  rise and the area id go to the Linus cloud, which computes the margin. The activity entity shows
-  the margin applied and whether it is learned or the default one.
+  without an illuminance sensor, the margin stays the lighting app's, 130 lx without a setting. This
+  margin is computed locally by Linus Brain: the rises stay in your Home Assistant, nothing goes to
+  the cloud for it, whether the trust contract is accepted or not. The activity entity shows the
+  margin applied and whether it is learned or the default one.
 - **Diagnostics and sync** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`): date of the last sync, state of the cloud connection, errors, monitored
   areas, rule triggers, and a button to sync now.

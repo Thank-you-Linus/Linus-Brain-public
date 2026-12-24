@@ -1,5 +1,6 @@
 """
-Lux jump of Linus Brain's own turn-ons (issue #50, step 2, TK-956).
+Lux jump of Linus Brain's own turn-ons (issue #50, step 2, TK-956), and the
+margin learned from it per area, locally (TK-990).
 
 Key responsibilities:
 - A turn-on caused by Linus Brain (its own Context), from every light of the
@@ -15,23 +16,30 @@ Key responsibilities:
 - Negative cases: another light already on, natural light not stable, no
   reading after the turn-on, no jump, no sensor, listening for too short a
   time, another light change during the window, a shutdown
-- The sender: nothing without consent or instance, exactly (area, jump) sent,
-  insights reloaded only when the cloud answers a margin
+- The margin of a list of jumps equals the withdrawn cloud rule
+  (percentile_cont(0.5), * 1.25 rounded up to 0.1 lx in numeric, from 5 jumps,
+  the last 20 only), the even-count trap 50.1 / 50.7 -> 63.0 included
+- The store keeps each area's last 20 jumps in Home Assistant, drops invalid
+  entries, survives a corrupt file, and LocalStorage keeps its default key
 - With a learned margin, replayed through the real rule engine: the lamps
   alone (above the app's limit, below the learned one) never turn the lights
   off; daylight above the learned limit does, after the exit delay
-- A learned margin survives an unreachable cloud, restart included (timeout,
-  HTTP 503), through the real I/O path, without error logs
-- The integration, through the real event bus: an own turn-on reaches the
-  cloud as {p_area_id, p_jump_lux} and the learned margin applies to the area;
-  a user's turn-on sends nothing; without consent, no meter
+- A learned margin survives an unreachable cloud and a restart (timeout,
+  HTTP 503), without error logs
+- The integration, through the real event bus, with the trust contract
+  accepted or refused: own turn-ons teach the area its margin and nothing of
+  it reaches the cloud (no light_jump path, no p_jump_lux body); a user's
+  turn-on keeps nothing; a cloud still serving an insight bright_margin_lux is
+  never read for it; no module of the component calls record_light_jump
 """
 
 import asyncio
 import importlib
+import math
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from homeassistant.core import Context, State
@@ -44,7 +52,13 @@ from ..const import (
     LIGHT_JUMP_STABLE_TOLERANCE_LUX,
     LIGHT_JUMP_WINDOW_SECONDS,
 )
-from ..utils.light_jump import LightJumpMeter, cloud_recorder
+from ..utils.light_jump import (
+    LIGHT_JUMPS_STORAGE_KEY,
+    LightJumpMeter,
+    LightJumpStore,
+    margin_from_jumps,
+)
+from ..utils.local_storage import STORAGE_KEY, LocalStorage
 from . import test_degraded_mode as dm
 from .conftest import RULE_ENGINE_MODULES
 
@@ -391,44 +405,220 @@ class TestNoMeasure:
         assert bench.cancelled == 1
 
 
-class TestCloudRecorder:
-    def _recorder(self, consent=True, instance="inst-1", answer=None):
-        client = MagicMock()
-        client.record_light_jump = AsyncMock(return_value=answer)
-        insights = MagicMock()
-        insights.async_reload = AsyncMock(return_value=True)
-        record = cloud_recorder(consent, lambda: instance, client, insights)
-        return record, client, insights
+# The withdrawn cloud rule's values (tests/db_bench/light_jumps_cycle.expected)
+MARGIN_CASES = [
+    pytest.param([100, 120, 80, 110], None, id="4-jumps-default"),
+    pytest.param([100, 120, 80, 110, 90], 125.0, id="5-jumps"),
+    pytest.param([100, 120, 80, 110, 90] + [10] * 17, 12.5, id="22-jumps-last-20"),
+    pytest.param([50.1] * 3 + [50.7] * 3, 63.0, id="even-count-trap"),
+    pytest.param([10, 20, 30, 40, 50, 60], 43.8, id="even-count-mean"),
+]
 
-    async def test_sends_the_area_and_the_jump_only(self):
-        record, client, insights = self._recorder(
-            answer={"samples": 2, "margin_lux": None}
-        )
-        await record(AREA, 80.0)
-        client.record_light_jump.assert_awaited_once_with(AREA, 80.0)
-        insights.async_reload.assert_not_awaited()
 
-    async def test_reloads_the_insights_when_a_margin_is_learned(self):
-        record, _, insights = self._recorder(answer={"samples": 5, "margin_lux": 125.0})
-        await record(AREA, 80.0)
-        insights.async_reload.assert_awaited_once_with("inst-1")
+class TestMarginFromJumps:
+    @pytest.mark.parametrize(("jumps", "margin"), MARGIN_CASES)
+    def test_equals_the_cloud_rule(self, jumps, margin):
+        assert margin_from_jumps(jumps) == margin
+
+    def test_the_trap_is_real(self):
+        """A float computation gives 63.1 where the SQL rule gives 63.0."""
+        median = 50.1 + 0.5 * (50.7 - 50.1)
+        assert math.ceil(median * 1.25 * 10) / 10 == 63.1
+        assert margin_from_jumps([50.1] * 3 + [50.7] * 3) == 63.0
+
+    def test_even_count_median_is_the_mean_of_the_middle_values(self):
+        # median (30 + 40) / 2 = 35 -> 43.75 -> 43.8, never 37.5 nor 50
+        assert margin_from_jumps([60, 10, 50, 20, 40, 30]) == 43.8
+
+    def test_only_the_last_20_count(self):
+        assert margin_from_jumps([1000] * 30 + [10] * 20) == 12.5
+
+
+def _stored(area: str, jumps: list[Any]) -> dict[str, Any]:
+    """The .storage entry of the jumps, as LocalStorage writes it."""
+    return {
+        "version": 1,
+        "key": LIGHT_JUMPS_STORAGE_KEY,
+        "data": {"version": 1, "rules": {area: {"jumps": jumps}}},
+    }
+
+
+class TestLocalStorageKey:
+    async def test_default_key_is_still_the_rules(self, hass, hass_storage):
+        local = LocalStorage(hass)
+        assert await local.async_save({"salon": {"conditions": []}})
+        assert STORAGE_KEY == "linus_brain.rules"
+        assert hass_storage[STORAGE_KEY]["data"]["rules"] == {
+            "salon": {"conditions": []}
+        }
+        assert await LocalStorage(hass).async_load() == {"salon": {"conditions": []}}
+
+    async def test_two_keys_do_not_see_each_other(self, hass, hass_storage):
+        rules = LocalStorage(hass)
+        jumps = LocalStorage(hass, storage_key=LIGHT_JUMPS_STORAGE_KEY)
+        assert await rules.async_save({"salon": {"conditions": []}})
+        assert await jumps.async_save({"salon": {"jumps": [80.0]}})
+
+        assert await LocalStorage(hass).async_load() == {"salon": {"conditions": []}}
+        assert await LocalStorage(
+            hass, storage_key=LIGHT_JUMPS_STORAGE_KEY
+        ).async_load() == {"salon": {"jumps": [80.0]}}
+
+
+class TestLightJumpStore:
+    async def test_keeps_the_last_20_and_saves_them(self, hass, hass_storage):
+        store = LightJumpStore(hass)
+        await store.async_load()
+        for jump in [100.0] * 5 + [10.0] * 20:
+            store.add(AREA, jump)
+        await hass.async_block_till_done()
+
+        assert store.jumps(AREA) == [10.0] * 20
+        assert store.margin(AREA) == 12.5
+        saved = hass_storage[LIGHT_JUMPS_STORAGE_KEY]["data"]["rules"]
+        assert saved == {AREA: {"jumps": [10.0] * 20}}
+
+    async def test_reloaded_from_storage(self, hass, hass_storage):
+        hass_storage[LIGHT_JUMPS_STORAGE_KEY] = _stored(AREA, [100, 120, 80, 110, 90])
+        store = LightJumpStore(hass)
+        await store.async_load()
+        assert store.margin(AREA) == 125.0
+        assert store.margin("cuisine") is None
+
+    async def test_invalid_entries_are_dropped(self, hass, hass_storage):
+        hass_storage[LIGHT_JUMPS_STORAGE_KEY] = {
+            "version": 1,
+            "key": LIGHT_JUMPS_STORAGE_KEY,
+            "data": {
+                "version": 1,
+                "rules": {
+                    AREA: {
+                        "jumps": [
+                            80,
+                            0,
+                            -5,
+                            1_000_000,
+                            float("nan"),
+                            float("inf"),
+                            "80",
+                            True,
+                            None,
+                            80.5,
+                        ]
+                    },
+                    "cuisine": {"jumps": "80"},
+                    "bureau": [80, 80],
+                },
+            },
+        }
+        store = LightJumpStore(hass)
+        await store.async_load()
+        assert store.jumps(AREA) == [80.0, 80.5]
+        assert store.jumps("cuisine") == []
+        assert store.jumps("bureau") == []
+
+    @pytest.mark.parametrize("rules", [[1, 2], "corrupt", 42])
+    async def test_rules_not_a_mapping_give_nothing(self, hass, hass_storage, rules):
+        hass_storage[LIGHT_JUMPS_STORAGE_KEY] = {
+            "version": 1,
+            "key": LIGHT_JUMPS_STORAGE_KEY,
+            "data": {"version": 1, "rules": rules},
+        }
+        store = LightJumpStore(hass)
+        await store.async_load()
+        assert store.jumps(AREA) == []
+        assert store.margin(AREA) is None
+
+    async def test_corrupt_file_gives_an_empty_store(self, hass, hass_storage):
+        """An unreadable data object: LocalStorage gives nothing, no exception."""
+        hass_storage[LIGHT_JUMPS_STORAGE_KEY] = {
+            "version": 1,
+            "key": LIGHT_JUMPS_STORAGE_KEY,
+            "data": ["not", "a", "mapping"],
+        }
+        store = LightJumpStore(hass)
+        await store.async_load()
+        assert store.margin(AREA) is None
+        store.add(AREA, 80.0)
+        await hass.async_block_till_done()
+        assert store.jumps(AREA) == [80.0]
+
+    @pytest.mark.parametrize("jump", [0, -1, 1_000_000, float("nan"), float("inf")])
+    async def test_an_invalid_jump_is_not_kept(self, hass, hass_storage, jump):
+        store = LightJumpStore(hass)
+        await store.async_load()
+        store.add(AREA, jump)
+        await hass.async_block_till_done()
+        assert store.jumps(AREA) == []
+        assert LIGHT_JUMPS_STORAGE_KEY not in hass_storage
+
+
+class TestNothingCallsTheCloud:
+    def test_no_module_calls_record_light_jump(self):
+        """Static guard: no .py of the component outside tests/ names it."""
+        root = Path(__file__).resolve().parent.parent
+        offenders = [
+            str(path.relative_to(root))
+            for path in root.rglob("*.py")
+            if "tests" not in path.relative_to(root).parts
+            and "record_light_jump" in path.read_text(encoding="utf-8")
+        ]
+        assert offenders == []
+
+
+def _normalized(text: str) -> str:
+    """Spaces and line breaks reduced: a sentence may be cut across two lines."""
+    return " ".join(text.split())
+
+
+class TestPromise:
+    """PROMESSE.md / PROMISE.md say the margin is computed locally (TK-990)."""
+
+    COMPONENT = Path(__file__).resolve().parent.parent
+    OLD = {
+        "PROMESSE.md": "la hausse et l'identifiant de la zone partent au cloud Linus,"
+        " qui calcule la marge",
+        "PROMISE.md": "the rise and the area id go to the Linus cloud, which computes"
+        " the margin",
+    }
+    NEW = {
+        "PROMESSE.md": "Cette marge est calculée sur place par Linus Brain : les hausses"
+        " restent dans votre Home Assistant, rien ne part au cloud pour elle,"
+        " contrat de confiance accepté ou non.",
+        "PROMISE.md": "This margin is computed locally by Linus Brain: the rises stay in"
+        " your Home Assistant, nothing goes to the cloud for it, whether the trust"
+        " contract is accepted or not.",
+    }
+    FALLBACK = {
+        "PROMESSE.md": "la marge reste celle de l'app d'éclairage, 130 lx sans réglage.",
+        "PROMISE.md": "the margin stays the lighting app's, 130 lx without a setting.",
+    }
+
+    @pytest.mark.parametrize("name", ["PROMESSE.md", "PROMISE.md"])
+    def test_says_the_margin_is_computed_locally(self, name):
+        text = _normalized((self.COMPONENT / name).read_text(encoding="utf-8"))
+        assert self.NEW[name] in text
+        assert self.FALLBACK[name] in text
+
+    @pytest.mark.parametrize("old", list(OLD.values()), ids=list(OLD))
+    def test_no_text_says_the_rise_goes_to_the_cloud(self, old):
+        for path in self.COMPONENT.rglob("*.md"):
+            text = _normalized(path.read_text(encoding="utf-8"))
+            assert old not in text, path
 
     @pytest.mark.parametrize(
-        ("consent", "instance"),
-        [(False, "inst-1"), (True, None)],
-        ids=["no_consent", "no_instance"],
+        "bullet",
+        [
+            "(area id, value in lux)",
+            "(identifiant de la pièce, valeur en lux)",
+            "brightness rise measured",
+            "écart de luminosité mesuré",
+        ],
     )
-    async def test_sends_nothing(self, consent, instance):
-        record, client, insights = self._recorder(consent, instance)
-        await record(AREA, 80.0)
-        client.record_light_jump.assert_not_awaited()
-        insights.async_reload.assert_not_awaited()
-
-    async def test_cloud_unreachable_drops_the_jump(self):
-        record, client, insights = self._recorder(answer=None)
-        await record(AREA, 80.0)
-        client.record_light_jump.assert_awaited_once()
-        insights.async_reload.assert_not_awaited()
+    def test_the_consent_summary_lists_no_rise(self, bullet):
+        """The config flow's summary of what goes to the cloud (TK-990)."""
+        for path in (self.COMPONENT / "translations").glob("*.json"):
+            assert bullet not in path.read_text(encoding="utf-8"), path
 
 
 # ---------------------------------------------------------------------------
@@ -436,17 +626,36 @@ class TestCloudRecorder:
 # ---------------------------------------------------------------------------
 
 
-def _serve_light_jumps(cloud: Any, margin: float | None) -> list[Any]:
-    """Answer rpc/record_light_jump; serve the learned margin once answered."""
-    bodies: list[Any] = []
+def _record_requests(cloud: Any) -> list[tuple[str, str, Any]]:
+    """Note every request the fake cloud routes: (verb, path, body)."""
+    requests: list[tuple[str, str, Any]] = []
     route = cloud._route
-    learned: list[dict[str, Any]] = []
 
     def _route(verb: str, path: str, body: Any):
-        if verb == "POST" and path == "rpc/record_light_jump":
-            bodies.append(body)
-            if margin is not None:
-                learned[:] = [
+        requests.append((verb, path, body))
+        return route(verb, path, body)
+
+    cloud._route = _route
+    return requests
+
+
+def _assert_no_light_jump_sent(cloud: Any, requests: list[tuple[str, str, Any]]):
+    """No path naming light_jump, no body carrying p_jump_lux reached the cloud."""
+    assert not [e for e in cloud.journal if "light_jump" in e["path"]]
+    assert not [r for r in requests if "light_jump" in r[1]]
+    assert not [r for r in requests if "p_jump_lux" in repr(r[2])]
+
+
+def _serve_learned_margin(cloud: Any, margin: float) -> None:
+    """A cloud still serving the area insight bright_margin_lux (TK-956)."""
+    route = cloud._route
+
+    def _route(verb: str, path: str, body: Any):
+        if verb == "GET" and path == "area_insights" and cloud.mode == "ok":
+            return dm._FakeResponse(
+                200,
+                [
+                    cloud.insight_row(),
                     {
                         "id": "insight-margin",
                         "instance_id": dm.INSTANCE_ID,
@@ -456,42 +665,33 @@ def _serve_light_jumps(cloud: Any, margin: float | None) -> list[Any]:
                         "confidence": 0.25,
                         "metadata": {},
                         "updated_at": "2026-12-23T00:00:00+00:00",
-                    }
-                ]
-            return dm._FakeResponse(200, {"samples": 5, "margin_lux": margin})
-        if verb == "GET" and path == "area_insights":
-            return dm._FakeResponse(200, [cloud.insight_row(), *learned])
-        return route(verb, path, body)
-
-    cloud._route = _route
-    return bodies
-
-
-def _learned_margin_row(margin: float) -> dict[str, Any]:
-    return {
-        "id": "insight-margin",
-        "instance_id": dm.INSTANCE_ID,
-        "area_id": dm.AREA_ID,
-        "insight_type": "bright_margin_lux",
-        "value": {"margin_lux": margin},
-        "confidence": 0.25,
-        "metadata": {},
-        "updated_at": "2026-12-23T00:00:00+00:00",
-    }
-
-
-def _serve_learned_margin(cloud: Any, margin: float) -> None:
-    """The area has already learned its margin: area_insights serves it."""
-    route = cloud._route
-
-    def _route(verb: str, path: str, body: Any):
-        if verb == "GET" and path == "area_insights" and cloud.mode == "ok":
-            return dm._FakeResponse(
-                200, [cloud.insight_row(), _learned_margin_row(margin)]
+                    },
+                ],
             )
         return route(verb, path, body)
 
     cloud._route = _route
+
+
+def _jump_store(hass, entry) -> LightJumpStore:
+    """The entry's store, through the area manager's learned_margin."""
+    learned_margin = dm._entry_data(hass, entry)["area_manager"].learned_margin
+    store = learned_margin.__self__
+    # The loaded integration is another copy of the module (see degraded_hass):
+    # compare by name, not by class
+    assert type(store).__name__ == LightJumpStore.__name__
+    return store
+
+
+def _activity_attributes(hass) -> dict[str, Any]:
+    """The attributes of the area's activity sensor (it shows the margin)."""
+    states = [
+        state
+        for state in hass.states.async_all("sensor")
+        if "bright_margin_source" in state.attributes
+    ]
+    assert len(states) == 1, [s.entity_id for s in states]
+    return dict(states[0].attributes)
 
 
 def _lux(hass, value: float) -> None:
@@ -521,33 +721,66 @@ async def _turn_on_and_measure(hass, freezer, context: Context) -> None:
     await dm._advance(hass, freezer, LIGHT_JUMP_WINDOW_SECONDS)
 
 
+async def _turn_off_and_settle(hass) -> None:
+    """Every light off and the room back to 5 lx, as before a measure."""
+    hass.states.async_set(dm.LIGHT_ID, "off")
+    await hass.async_block_till_done()
+    _lux(hass, 5)
+    await hass.async_block_till_done()
+
+
+async def _setup_with_consent(hass, fake_cloud, consent: bool):
+    """Set an entry up with the trust contract accepted or refused."""
+    entry = dm._register_entry(hass, {CONF_CONTRACT_ACCEPTED: consent})
+    with patch.object(
+        dm._integration_module("utils.supabase_client"),
+        "async_get_clientsession",
+        return_value=fake_cloud,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
 class TestThroughTheEventBus:
-    async def test_own_turn_on_teaches_the_area_its_margin(
+    @pytest.mark.parametrize("consent", [True, False], ids=["consent", "no_consent"])
+    async def test_own_turn_ons_teach_the_area_its_margin_locally(
         self,
         degraded_hass,
-        config_entry,
-        setup_entry,
         fake_cloud,
         freezer,
         assert_no_unexpected_errors,
+        consent,
     ):
-        bodies = _serve_light_jumps(fake_cloud, margin=100.0)
-        assert await setup_entry("ok") is True
-        data = dm._entry_data(degraded_hass, config_entry)
+        requests = _record_requests(fake_cloud)
+        entry = await _setup_with_consent(degraded_hass, fake_cloud, consent)
+        data = dm._entry_data(degraded_hass, entry)
         area_manager = data["area_manager"]
+        assert data["event_listener"].light_jump_meter is not None
         assert area_manager.get_bright_margin(dm.AREA_ID) == (130.0, "app")
 
-        own = data["rule_engine"].action_executor._new_context()
-        await _turn_on_and_measure(degraded_hass, freezer, own)
+        for count in range(1, 6):
+            if count > 1:
+                await _turn_off_and_settle(degraded_hass)
+            own = data["rule_engine"].action_executor._new_context()
+            await _turn_on_and_measure(degraded_hass, freezer, own)
+            if count < 5:
+                assert area_manager.get_bright_margin(dm.AREA_ID) == (130.0, "app")
 
-        assert bodies == [{"p_area_id": dm.AREA_ID, "p_jump_lux": 80.0}]
+        assert _jump_store(degraded_hass, entry).jumps(dm.AREA_ID) == [80.0] * 5
         assert area_manager.get_bright_margin(dm.AREA_ID) == (100.0, "learned")
         state = area_manager.get_area_environmental_state(dm.AREA_ID)
         assert state["bright_threshold"] == state["dark_threshold"] + 100.0
         assert state["bright_margin_source"] == "learned"
+        _assert_no_light_jump_sent(fake_cloud, requests)
+        if not consent:
+            # Without the contract the client is disabled: no I/O at all
+            assert fake_cloud.journal == []
+        assert await degraded_hass.config_entries.async_unload(entry.entry_id)
+        await degraded_hass.async_block_till_done()
         assert_no_unexpected_errors()
 
-    async def test_a_users_turn_on_sends_nothing(
+    async def test_a_users_turn_on_keeps_nothing(
         self,
         degraded_hass,
         config_entry,
@@ -556,31 +789,28 @@ class TestThroughTheEventBus:
         freezer,
         assert_no_unexpected_errors,
     ):
-        bodies = _serve_light_jumps(fake_cloud, margin=100.0)
+        requests = _record_requests(fake_cloud)
         assert await setup_entry("ok") is True
 
         await _turn_on_and_measure(degraded_hass, freezer, Context(user_id=dm.USER_ID))
 
-        assert bodies == []
+        assert _jump_store(degraded_hass, config_entry).jumps(dm.AREA_ID) == []
+        _assert_no_light_jump_sent(fake_cloud, requests)
         assert_no_unexpected_errors()
 
-    async def test_without_consent_there_is_no_meter(
-        self, degraded_hass, fake_cloud, assert_no_unexpected_errors
+    async def test_a_margin_still_served_by_the_cloud_is_never_read(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        assert_no_unexpected_errors,
     ):
-        entry = dm._register_entry(degraded_hass, {CONF_CONTRACT_ACCEPTED: False})
-        with patch.object(
-            dm._integration_module("utils.supabase_client"),
-            "async_get_clientsession",
-            return_value=fake_cloud,
-        ):
-            assert await degraded_hass.config_entries.async_setup(entry.entry_id)
-        await degraded_hass.async_block_till_done()
-        data = dm._entry_data(degraded_hass, entry)
+        _serve_learned_margin(fake_cloud, 100.0)
+        assert await setup_entry("ok") is True
+        area_manager = dm._entry_data(degraded_hass, config_entry)["area_manager"]
 
-        assert data["event_listener"].light_jump_meter is None
-        assert data["area_manager"].learned_margin_instance is None
-        assert await degraded_hass.config_entries.async_unload(entry.entry_id)
-        await degraded_hass.async_block_till_done()
+        assert area_manager.get_bright_margin(dm.AREA_ID) == (130.0, "app")
         assert_no_unexpected_errors()
 
     async def test_an_area_group_following_its_member_lets_the_measure_through(
@@ -593,7 +823,7 @@ class TestThroughTheEventBus:
         assert_no_unexpected_errors,
     ):
         """Linus Dashboard's group of the area follows with a fresh Context."""
-        bodies = _serve_light_jumps(fake_cloud, margin=None)
+        requests = _record_requests(fake_cloud)
         group_id = "light.salon_group"
         entity_reg = er.async_get(degraded_hass)
         group = entity_reg.async_get_or_create(
@@ -624,7 +854,8 @@ class TestThroughTheEventBus:
         await degraded_hass.async_block_till_done()
         await dm._advance(degraded_hass, freezer, LIGHT_JUMP_WINDOW_SECONDS)
 
-        assert bodies == [{"p_area_id": dm.AREA_ID, "p_jump_lux": 80.0}]
+        assert _jump_store(degraded_hass, config_entry).jumps(dm.AREA_ID) == [80.0]
+        _assert_no_light_jump_sent(fake_cloud, requests)
         assert_no_unexpected_errors()
 
 
@@ -650,15 +881,16 @@ class TestLearnedMarginReplayed:
         self,
         instant_engine,
         degraded_hass,
+        hass_storage,
         config_entry,
         setup_entry,
         fake_cloud,
         freezer,
         assert_no_unexpected_errors,
     ):
-        # Threshold 20 lx: the app's limit is 150 lx, the learned one 220 lx;
-        # daytime, so only the sensor decides
-        _serve_learned_margin(fake_cloud, 200.0)
+        # Threshold 20 lx: the app's limit is 150 lx, the learned one 220 lx
+        # (5 jumps of 160 lx kept locally); daytime, so only the sensor decides
+        hass_storage[LIGHT_JUMPS_STORAGE_KEY] = _stored(dm.AREA_ID, [160.0] * 5)
         degraded_hass.states.async_set("sun.sun", "above_horizon", {"elevation": 30.0})
         assert await setup_entry("ok") is True
         area_manager = dm._entry_data(degraded_hass, config_entry)["area_manager"]
@@ -700,6 +932,7 @@ class TestLearnedMarginWithoutTheCloud:
     async def test_survives_an_outage_and_a_restart(
         self,
         degraded_hass,
+        hass_storage,
         config_entry,
         setup_entry,
         fake_cloud,
@@ -707,7 +940,7 @@ class TestLearnedMarginWithoutTheCloud:
         assert_no_unexpected_errors,
         failure_mode,
     ):
-        _serve_learned_margin(fake_cloud, 100.0)
+        hass_storage[LIGHT_JUMPS_STORAGE_KEY] = _stored(dm.AREA_ID, [80.0] * 5)
         assert await setup_entry("ok") is True
         data = dm._entry_data(degraded_hass, config_entry)
         assert data["area_manager"].get_bright_margin(dm.AREA_ID) == (
@@ -729,6 +962,43 @@ class TestLearnedMarginWithoutTheCloud:
         assert await setup_entry(failure_mode) is True
         restarted = dm._entry_data(degraded_hass, config_entry)["area_manager"]
         assert restarted.get_bright_margin(dm.AREA_ID) == (100.0, "learned")
+        assert_no_unexpected_errors()
+
+
+class TestLearnedMarginSurvivesARestart:
+    async def test_same_margin_after_reloading_the_entry(
+        self,
+        degraded_hass,
+        hass_storage,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        assert_no_unexpected_errors,
+    ):
+        assert await setup_entry("ok") is True
+        store = _jump_store(degraded_hass, config_entry)
+        for jump in (100.0, 120.0, 80.0, 110.0, 90.0, 95.0):
+            store.add(dm.AREA_ID, jump)
+        await degraded_hass.async_block_till_done()
+        area_manager = dm._entry_data(degraded_hass, config_entry)["area_manager"]
+        before = area_manager.get_bright_margin(dm.AREA_ID)
+        assert before == (121.9, "learned")
+        assert hass_storage[LIGHT_JUMPS_STORAGE_KEY]["data"]["rules"][dm.AREA_ID] == {
+            "jumps": [100.0, 120.0, 80.0, 110.0, 90.0, 95.0]
+        }
+
+        assert await degraded_hass.config_entries.async_unload(config_entry.entry_id)
+        await degraded_hass.async_block_till_done()
+        assert await setup_entry("ok") is True
+
+        restarted = dm._entry_data(degraded_hass, config_entry)["area_manager"]
+        assert restarted.get_bright_margin(dm.AREA_ID) == before
+        state = restarted.get_area_environmental_state(dm.AREA_ID)
+        assert state["bright_margin_source"] == "learned"
+        assert state["bright_margin_lux"] == 121.9
+        attributes = _activity_attributes(degraded_hass)
+        assert attributes["bright_margin_lux"] == 121.9
+        assert attributes["bright_margin_source"] == "learned"
         assert_no_unexpected_errors()
 
 

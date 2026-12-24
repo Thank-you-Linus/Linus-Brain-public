@@ -76,9 +76,10 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
   de luminosité seule ne compte jamais comme un allumage (décidé le 23 décembre 2026). À partir de
   5 allumages de ce type, la marge de la zone devient 1,25 × la médiane de ses 20 dernières hausses,
   arrondie au dixième de lux supérieur ; d'ici là, et dans une zone sans capteur de luminosité, la
-  marge reste 130 lx. Seulement avec le contrat de confiance accepté : la hausse et l'identifiant de
-  la zone partent au cloud Linus, qui calcule la marge. L'entité d'activité affiche la marge appliquée
-  et si elle est apprise ou celle par défaut.
+  marge reste celle de l'app d'éclairage, 130 lx sans réglage. Cette marge est calculée sur place par
+  Linus Brain : les hausses restent dans votre Home Assistant, rien ne part au cloud pour elle,
+  contrat de confiance accepté ou non. L'entité d'activité affiche la marge appliquée et si elle est
+  apprise ou celle par défaut.
 - **Diagnostics et synchro** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`) : date de la dernière synchronisation, état de la connexion au cloud,
   erreurs, zones surveillées, déclenchements des règles, et un bouton pour synchroniser maintenant.

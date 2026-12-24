@@ -101,10 +101,12 @@ DEFAULT_DARK_THRESHOLD_SUN_ELEVATION = (
 # Default of the automatic lighting app's bright_margin_lux (issue #50: the cloud
 # carries it, see utils/lighting_settings.py; at least 0)
 BRIGHT_MARGIN_LUX = 130.0
-# Brightness margin learned per area (issue #50, step 2, TK-956). Brain measures the
-# lux jump of a turn-on made by Linus Brain itself (its own Context, never a lux
-# variation) and the cloud learns from these jumps a margin per area (insight
-# BRIGHT_MARGIN_INSIGHT), which replaces the app's bright_margin_lux in that area.
+# Brightness margin learned per area (issue #50, step 2, TK-956; local since TK-990).
+# Brain measures the lux jump of a turn-on made by Linus Brain itself (its own
+# Context, never a lux variation), keeps the jumps in Home Assistant
+# (utils/light_jump.LightJumpStore) and computes from them a margin per area on
+# the spot (utils/light_jump.margin_from_jumps), which replaces the app's
+# bright_margin_lux in that area. Nothing of it goes to the cloud.
 # Values proposed by the session of 2026-12-23, adjustable:
 # - the reading that measures the jump is taken this long after the turn-on, and
 #   any other light change of the area in that time cancels the measure
@@ -117,7 +119,14 @@ LIGHT_JUMP_STABLE_TOLERANCE_LUX = 15.0
 #   its other lights, a group's members) within this delay belong to the same
 #   measure; a turn-on by another call cancels it
 LIGHT_JUMP_GROUP_SECONDS = 5
-BRIGHT_MARGIN_INSIGHT = "bright_margin_lux"
+# - the rule of the margin, the one the cloud applied until TK-990
+#   (migrations/2026-12-23_00-00_light_jumps/migration.sql, withdrawn): the last
+#   LIGHT_JUMP_KEPT jumps of the area are kept and read; from LIGHT_JUMP_MIN_SAMPLES
+#   of them the margin is their median * LIGHT_JUMP_SAFETY_FACTOR, rounded up to
+#   0.1 lx (a decimal string: the computation is done in Decimal, as numeric in SQL)
+LIGHT_JUMP_KEPT = 20
+LIGHT_JUMP_MIN_SAMPLES = 5
+LIGHT_JUMP_SAFETY_FACTOR = "1.25"
 # Delay before brightness turns the lights off, whatever the activity's timeout.
 # Default of the automatic lighting app's exit_delay_seconds (issue #50, at least 60 s)
 ENVIRONMENTAL_EXIT_DELAY_SECONDS = 300

@@ -615,7 +615,7 @@ class LinusAreaContextSensor(CoordinatorEntity, SensorEntity):
             "dark_threshold": area_state.get("dark_threshold"),
             "bright_threshold": area_state.get("bright_threshold"),
             # The margin of the area: learned from Linus Brain's own turn-ons
-            # ("learned", TK-956) or the app's ("app")
+            # ("learned", TK-956, computed locally since TK-990) or the app's ("app")
             "bright_margin_lux": area_state.get("bright_margin_lux"),
             "bright_margin_source": area_state.get("bright_margin_source"),
             # Delay before brightness turns the lights off (issue #50: from the cloud)

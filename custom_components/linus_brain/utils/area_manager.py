@@ -38,7 +38,6 @@ if TYPE_CHECKING:
     from ..utils.insights_manager import InsightsManager
 
 from ..const import (
-    BRIGHT_MARGIN_INSIGHT,
     BRIGHT_MARGIN_LUX,
     CONF_PRESENCE_DETECTION_CONFIG,
     DEFAULT_ACTIVITY_TYPES,
@@ -259,10 +258,10 @@ class AreaManager:
         # set by the area's number entity; an area without one turns on at
         # DEFAULT_TURN_ON_BRIGHTNESS_PCT
         self._turn_on_brightness: dict[str, int] = {}
-        # The instance whose learned margins apply (TK-956): set by the setup
-        # only with the trust contract accepted; None, the app's margin applies
-        # in every area
-        self.learned_margin_instance: Callable[[], str | None] | None = None
+        # The margin learned per area from Linus Brain's own turn-ons (TK-956),
+        # computed locally (TK-990): area id -> margin or None, set by the setup
+        # (LightJumpStore.margin); None, the app's margin applies in every area
+        self.learned_margin: Callable[[str], float | None] | None = None
 
     def set_turn_on_brightness(self, area_id: str, value: Any) -> int:
         """
@@ -297,10 +296,11 @@ class AreaManager:
     def get_bright_margin(self, area_id: str) -> tuple[float, str]:
         """The brightness margin of an area, in lux, and where it comes from.
 
-        The margin learned for the area (insight bright_margin_lux of this
-        instance, TK-956) when there is a usable one, the trust contract is
-        accepted and the instance is known: ("learned"); otherwise the automatic
-        lighting app's bright_margin_lux, or BRIGHT_MARGIN_LUX: ("app").
+        The margin learned for the area (TK-956), computed locally from the
+        jumps kept in Home Assistant (learned_margin, TK-990), when there is a
+        usable one: ("learned"); otherwise the automatic lighting app's
+        bright_margin_lux, or BRIGHT_MARGIN_LUX: ("app"). Nothing is read from
+        the cloud for the learned margin.
         """
         learned = self._learned_bright_margin(area_id)
         if learned is not None:
@@ -311,20 +311,9 @@ class AreaManager:
         return margin, "app"
 
     def _learned_bright_margin(self, area_id: str) -> float | None:
-        if self._insights_manager is None or self.learned_margin_instance is None:
+        if self.learned_margin is None:
             return None
-        instance_id = self.learned_margin_instance()
-        if not instance_id:
-            return None
-        insight = self._insights_manager.get_instance_insight(
-            instance_id, area_id, BRIGHT_MARGIN_INSIGHT
-        )
-        if not isinstance(insight, dict):
-            return None
-        value = insight.get("value")
-        if not isinstance(value, dict):
-            return None
-        return lighting_settings.learned_bright_margin_lux(value.get("margin_lux"))
+        return lighting_settings.learned_bright_margin_lux(self.learned_margin(area_id))
 
     def suspend_bright_off(self, area_id: str) -> None:
         """Stop brightness from turning the lights off until the area is empty."""

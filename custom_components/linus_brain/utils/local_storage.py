@@ -1,9 +1,13 @@
 """
 Local storage for automation rules.
 
-Provides persistent storage for rules in .storage/linus_rules.json.
+Provides persistent storage for rules in .storage/linus_brain.rules.
 Handles atomic writes, corruption recovery, and offline-first architecture.
 Rules are keyed by area_id for consistency with Home Assistant terminology.
+
+Another key can be given (storage_key): the lux rises of the brightness margin
+learned per area (TK-990, utils/light_jump.LightJumpStore) live under
+linus_brain.light_jumps, in the same format, keyed by area_id too.
 """
 
 import asyncio
@@ -29,15 +33,16 @@ class LocalStorage:
     Storage location: .storage/linus_rules.json
     """
 
-    def __init__(self, hass: HomeAssistant) -> None:
+    def __init__(self, hass: HomeAssistant, storage_key: str = STORAGE_KEY) -> None:
         """
         Initialize local storage.
 
         Args:
             hass: Home Assistant instance
+            storage_key: Key of the .storage file (default: the rules')
         """
         self.hass = hass
-        self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        self._store: Store = Store(hass, STORAGE_VERSION, storage_key)
         self._lock = asyncio.Lock()
         self._rules: dict[str, dict[str, Any]] = {}
 

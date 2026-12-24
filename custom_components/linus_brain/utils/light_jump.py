@@ -1,8 +1,16 @@
 """
-Lux jump of a turn-on made by Linus Brain (issue #50, step 2, TK-956).
+Lux jump of a turn-on made by Linus Brain (issue #50, step 2, TK-956), and the
+brightness margin learned from it per area, locally (TK-990).
 
-The cloud learns a brightness margin per area from the lux jumps Brain
-measures. Knowing that the lamps were turned on never comes from a lux
+Key responsibilities:
+- LightJumpMeter: measures the lux jump of Linus Brain's own turn-ons;
+- LightJumpStore: keeps each area's last LIGHT_JUMP_KEPT jumps in Home
+  Assistant (utils/local_storage.py, key linus_brain.light_jumps), so they
+  survive a restart, and gives the area's margin;
+- margin_from_jumps: the margin of a list of jumps, with exactly the rule the
+  cloud applied until TK-990 (median * 1.25 rounded up to 0.1 lx, from 5 jumps).
+
+Knowing that the lamps were turned on never comes from a lux
 variation (decision of Julien, 2026-12-23): it comes from the lights' state
 and from the Context of the change, which must be one of Linus Brain's own
 calls (ActionExecutor.own_command_id). A turn-on by someone else, or of an
@@ -40,16 +48,19 @@ fresh Context, a Home Assistant group writes its state before the member's
 event reaches Brain; counting either would cancel or refuse every measure of
 an area holding one.
 
-What leaves Brain is the jump and the area id only (record_light_jump of the
-cloud ties it to the caller's instance): no device nor light name. A jump is
-a measure, never buffered nor retried.
+Nothing of it leaves Home Assistant (decision of Julien, 2026-12-24, TK-990):
+the jumps are kept and the margin is computed on the spot, with or without the
+trust contract accepted. Until TK-990 the cloud received each jump with the
+area id and computed the margin (a cloud function, withdrawn).
 """
 
 import logging
+import math
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import ROUND_CEILING, Decimal
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import STATE_OFF, STATE_ON
@@ -57,18 +68,27 @@ from homeassistant.core import Context, HomeAssistant, State, callback
 from homeassistant.helpers.event import async_call_later
 
 from ..const import (
+    DOMAIN,
     LIGHT_JUMP_GROUP_SECONDS,
+    LIGHT_JUMP_KEPT,
+    LIGHT_JUMP_MIN_SAMPLES,
+    LIGHT_JUMP_SAFETY_FACTOR,
     LIGHT_JUMP_STABLE_SECONDS,
     LIGHT_JUMP_STABLE_TOLERANCE_LUX,
     LIGHT_JUMP_WINDOW_SECONDS,
 )
+from .local_storage import LocalStorage
 
 if TYPE_CHECKING:
     from .area_manager import AreaManager
-    from .insights_manager import InsightsManager
-    from .supabase_client import SupabaseClient
 
 _LOGGER = logging.getLogger(__name__)
+
+# The .storage key of the jumps (TK-990), next to linus_brain.rules
+LIGHT_JUMPS_STORAGE_KEY = f"{DOMAIN}.light_jumps"
+# A jump is kept only inside ]0, MAX_JUMP_LUX[ and finite: what the CHECK of the
+# withdrawn cloud table refused is never kept either
+MAX_JUMP_LUX = 1_000_000
 
 # Cancels a scheduled call
 Cancel = Callable[[], None]
@@ -247,43 +267,118 @@ def _is_group(state: State) -> bool:
     return bool(state.attributes.get("entity_id"))
 
 
-def cloud_recorder(
-    consent_given: bool,
-    instance_id: Callable[[], str | None],
-    client: "SupabaseClient",
-    insights_manager: "InsightsManager",
-) -> Callable[[str, float], Awaitable[None]]:
+def margin_from_jumps(jumps: list[float]) -> float | None:
     """
-    The sender of a measured jump to the cloud.
+    The brightness margin (lux) of an area's jumps, or None below 5 jumps.
 
-    Nothing leaves without the trust contract accepted and a known instance.
-    When the cloud answers a margin (5 jumps or more in the area), the insights
-    are reloaded, so the area's margin applies at once. A failure is logged at
-    debug level and dropped (a measure is never retried).
+    Exactly the rule the cloud applied until TK-990
+    (migrations/2026-12-23_00-00_light_jumps/migration.sql):
+    - fewer than LIGHT_JUMP_MIN_SAMPLES jumps: None (the app's margin applies);
+    - else, on the last LIGHT_JUMP_KEPT jumps, the median as
+      percentile_cont(0.5) computes it in double precision: the middle value,
+      or lo + 0.5 * (hi - lo) for an even count;
+    - cast to numeric as PostgreSQL does (15 significant digits), then
+      * LIGHT_JUMP_SAFETY_FACTOR, rounded UP to 0.1 lx, in Decimal.
+
+    The Decimal step is load-bearing: for [50.1, 50.1, 50.1, 50.7, 50.7, 50.7]
+    a float computation gives 63.1, the SQL rule (and this one) 63.0.
+    """
+    window = list(jumps)[-LIGHT_JUMP_KEPT:]
+    if len(window) < LIGHT_JUMP_MIN_SAMPLES:
+        return None
+    ordered = sorted(float(jump) for jump in window)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        median = ordered[middle]
+    else:
+        lo, hi = ordered[middle - 1], ordered[middle]
+        median = lo + 0.5 * (hi - lo)
+    numeric = Decimal(f"{median:.15g}")
+    tenths = (numeric * Decimal(LIGHT_JUMP_SAFETY_FACTOR) * 10).to_integral_value(
+        ROUND_CEILING
+    )
+    return float(tenths / 10)
+
+
+def _valid_jump(value: Any) -> bool:
+    """A jump that can be kept: a finite number in ]0, MAX_JUMP_LUX[."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return math.isfinite(value) and 0 < value < MAX_JUMP_LUX
+
+
+class LightJumpStore:
+    """
+    The jumps of each area, kept in Home Assistant (TK-990).
+
+    Stored through LocalStorage under LIGHT_JUMPS_STORAGE_KEY, in its format:
+    {"version": 1, "rules": {area_id: {"jumps": [jump, ...]}}}, at most
+    LIGHT_JUMP_KEPT jumps per area, in order of arrival. Nothing is sent
+    anywhere.
     """
 
-    async def record(area_id: str, jump_lux: float) -> None:
-        current = instance_id()
-        if not consent_given or current is None:
-            return
-        result: dict[str, Any] | None = await client.record_light_jump(
-            area_id, jump_lux
-        )
-        if result is None:
-            return
-        if result.get("margin_lux") is not None:
-            await insights_manager.async_reload(current)
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+        self._local = LocalStorage(hass, storage_key=LIGHT_JUMPS_STORAGE_KEY)
+        self._jumps: dict[str, list[float]] = {}
 
-    return record
+    async def async_load(self) -> None:
+        """
+        Read the stored jumps; an invalid entry is dropped.
+
+        An unreadable file gives no jump (LocalStorage logs it), never an
+        exception.
+        """
+        stored = await self._local.async_load()
+        self._jumps = {}
+        if not isinstance(stored, dict):
+            _LOGGER.warning("Light jumps: stored data is not a mapping, ignored")
+            return
+        dropped = 0
+        for area_id, entry in stored.items():
+            raw = entry.get("jumps") if isinstance(entry, dict) else None
+            if not isinstance(area_id, str) or not area_id or not isinstance(raw, list):
+                dropped += 1
+                continue
+            jumps = [float(jump) for jump in raw if _valid_jump(jump)]
+            dropped += len(raw) - len(jumps)
+            if jumps:
+                self._jumps[area_id] = jumps[-LIGHT_JUMP_KEPT:]
+        if dropped:
+            _LOGGER.warning(f"Light jumps: {dropped} invalid stored entries dropped")
+        _LOGGER.debug(f"Light jumps loaded for {len(self._jumps)} areas")
+
+    def add(self, area_id: str, jump_lux: float) -> None:
+        """Keep a measured jump (the meter's on_jump), then save in the background."""
+        if not area_id or not _valid_jump(jump_lux):
+            _LOGGER.debug(f"Light jump {area_id}: {jump_lux} lx not kept")
+            return
+        jumps = self._jumps.setdefault(area_id, [])
+        jumps.append(float(jump_lux))
+        del jumps[:-LIGHT_JUMP_KEPT]
+        snapshot = {area: {"jumps": list(kept)} for area, kept in self._jumps.items()}
+        self._hass.async_create_task(self._local.async_save(snapshot))
+
+    def jumps(self, area_id: str) -> list[float]:
+        """The kept jumps of an area, oldest first."""
+        return list(self._jumps.get(area_id, []))
+
+    def margin(self, area_id: str) -> float | None:
+        """The margin learned for the area, or None (fewer than 5 jumps)."""
+        return margin_from_jumps(self._jumps.get(area_id, []))
 
 
 def build_meter(
     hass: HomeAssistant,
     area_manager: "AreaManager",
     own_command: Callable[[Context | None], str | None],
-    record: Callable[[str, float], Awaitable[None]],
+    on_jump: Callable[[str, float], None],
 ) -> LightJumpMeter:
-    """The meter of an entry, on Home Assistant's states, timers and tasks."""
+    """The meter of an entry, on Home Assistant's states and timers.
+
+    on_jump is called synchronously with each measured jump
+    (LightJumpStore.add).
+    """
 
     def call_later(delay: float, action: Callable[[], None]) -> Cancel:
         @callback
@@ -291,9 +386,6 @@ def build_meter(
             action()
 
         return async_call_later(hass, delay, _run)
-
-    def on_jump(area_id: str, jump_lux: float) -> None:
-        hass.async_create_task(record(area_id, jump_lux))
 
     return LightJumpMeter(
         read_lux=area_manager.get_area_illuminance,

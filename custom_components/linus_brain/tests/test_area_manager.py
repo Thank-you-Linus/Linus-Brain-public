@@ -982,7 +982,7 @@ class TestLightingSettingsFromTheApp:
 
 
 def _margin_row(margin, *, instance="instance-1", area="living_room"):
-    """An insight row bright_margin_lux as the cloud writes it (TK-956)."""
+    """An insight row bright_margin_lux as the cloud wrote it until TK-990."""
     return {
         "instance_id": instance,
         "area_id": area,
@@ -992,31 +992,33 @@ def _margin_row(margin, *, instance="instance-1", area="living_room"):
     }
 
 
-class TestLearnedMarginPerArea:
-    """The margin learned for an area (TK-956) replaces the app's in that area only.
+async def _jump_store(rules):
+    """A LightJumpStore loaded from local storage holding these rules (TK-990)."""
+    from ..utils.light_jump import LightJumpStore
 
-    Only the instance's own insight bright_margin_lux of that area counts, with
-    the trust contract accepted (learned_margin_instance set by the setup) and a
-    known instance; otherwise the app's margin applies.
+    store = LightJumpStore(MagicMock())
+    store._local.async_load = AsyncMock(return_value=rules)
+    await store.async_load()
+    return store
+
+
+class TestLearnedMarginPerArea:
+    """The margin learned for an area replaces the app's in that area only.
+
+    Learned from Linus Brain's own turn-ons (TK-956) and computed locally from
+    the jumps kept in Home Assistant (TK-990): learned_margin, set by the setup
+    to LightJumpStore.margin. Nothing is read from the cloud for it.
     """
 
-    INSTANCE = "instance-1"
-
-    @staticmethod
-    def _insights(rows):
-        from ..utils.insights_manager import InsightsManager
-
-        insights = InsightsManager(MagicMock())
-        insights._populate_cache(rows)
-        return insights
-
-    def _setup(self, area_manager, rows, instance="instance-1"):
+    async def _setup(self, area_manager, rules):
         area_manager._app_storage = None
-        area_manager._insights_manager = self._insights(rows)
-        area_manager.learned_margin_instance = lambda: instance
+        store = await _jump_store(rules)
+        area_manager.learned_margin = store.margin
+        return store
 
-    def test_learned_margin_applies_to_its_area(self, area_manager, hass, caplog):
-        self._setup(area_manager, [_margin_row(40)])
+    async def test_learned_margin_applies_to_its_area(self, area_manager, hass, caplog):
+        # 5 jumps of 32 lx: 32 * 1.25 = 40 lx
+        await self._setup(area_manager, {"living_room": {"jumps": [32.0] * 5}})
 
         result = _read(area_manager, hass, 10)
         assert result["bright_threshold"] == 60
@@ -1029,80 +1031,66 @@ class TestLearnedMarginPerArea:
         assert kitchen["bright_margin_source"] == "app"
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
-    def test_lights_off_single_threshold_still(self, area_manager, hass):
-        self._setup(area_manager, [_margin_row(40)])
+    async def test_lights_off_single_threshold_still(self, area_manager, hass):
+        await self._setup(area_manager, {"living_room": {"jumps": [32.0] * 5}})
 
         result = _read(area_manager, hass, 10, light="off")
         assert result["bright_threshold"] == 20
         assert result["bright_margin_source"] == "learned"
 
+    async def test_a_new_jump_applies_without_reload(self, area_manager, hass):
+        store = await self._setup(area_manager, {"living_room": {"jumps": [32.0] * 4}})
+        assert _read(area_manager, hass, 10)["bright_margin_source"] == "app"
+
+        store._jumps["living_room"].append(32.0)
+        result = _read(area_manager, hass, 10)
+        assert result["bright_margin_source"] == "learned"
+        assert result["bright_threshold"] == 60
+
     @pytest.mark.parametrize(
-        ("rows", "instance", "wired"),
+        "rules",
         [
-            pytest.param([], "instance-1", True, id="nothing-learned"),
-            pytest.param(
-                [_margin_row(40, instance="other")],
-                "instance-1",
-                True,
-                id="other-instance",
-            ),
-            pytest.param(
-                [_margin_row(40, instance=None)],
-                "instance-1",
-                True,
-                id="global-insight",
-            ),
-            pytest.param(
-                [_margin_row(40)],
-                None,
-                True,
-                id="instance-unknown",
-            ),
-            pytest.param(
-                [_margin_row(40)],
-                "instance-1",
-                False,
-                id="no-consent",
-            ),
-            pytest.param(
-                [_margin_row(None)],
-                "instance-1",
-                True,
-                id="margin-null",
-            ),
+            pytest.param({}, id="nothing-learned"),
+            pytest.param({"living_room": {"jumps": [32.0] * 4}}, id="4-jumps"),
+            pytest.param({"kitchen": {"jumps": [32.0] * 5}}, id="other-area"),
+            pytest.param({"living_room": {"jumps": ["32"] * 5}}, id="invalid-jumps"),
         ],
     )
-    def test_otherwise_the_apps_margin(self, area_manager, hass, rows, instance, wired):
-        self._setup(area_manager, rows, instance)
-        if not wired:
-            area_manager.learned_margin_instance = None
+    async def test_otherwise_the_apps_margin(self, area_manager, hass, rules):
+        await self._setup(area_manager, rules)
 
         result = _read(area_manager, hass, 10)
         assert result["bright_threshold"] == 150
         assert result["bright_margin_source"] == "app"
 
-    def test_without_insights_manager_the_apps_margin(self, area_manager, hass):
-        self._setup(area_manager, [_margin_row(40)])
-        area_manager._insights_manager = None
+    def test_not_wired_the_apps_margin(self, area_manager, hass):
+        area_manager._app_storage = None
+        area_manager.learned_margin = None
+
+        assert area_manager.get_bright_margin("living_room") == (130.0, "app")
+
+    def test_an_insight_from_the_cloud_is_never_read(self, area_manager, hass):
+        """A cloud still serving bright_margin_lux changes nothing (TK-990)."""
+        from ..utils.insights_manager import InsightsManager
+
+        insights = InsightsManager(MagicMock())
+        insights._populate_cache([_margin_row(40)])
+        area_manager._app_storage = None
+        area_manager._insights_manager = insights
+        area_manager.learned_margin = None
 
         assert area_manager.get_bright_margin("living_room") == (130.0, "app")
 
     @pytest.mark.parametrize("margin", [-5, 1_000_000, "40", True, float("nan")])
     def test_out_of_bounds_learned_margin(self, area_manager, hass, caplog, margin):
-        self._setup(area_manager, [_margin_row(margin)])
+        area_manager._app_storage = None
+        area_manager.learned_margin = lambda area_id: margin
 
         assert area_manager.get_bright_margin("living_room") == (130.0, "app")
         messages = [
             r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
         ]
         assert any("learned bright_margin_lux" in m for m in messages)
-
-    def test_value_not_a_dict(self, area_manager, hass):
-        row = _margin_row(40)
-        row["value"] = 40
-        self._setup(area_manager, [row])
-
-        assert area_manager.get_bright_margin("living_room") == (130.0, "app")
 
 
 class TestActivitySensorDarkStateAttributes:
