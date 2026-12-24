@@ -11,6 +11,9 @@ Key responsibilities:
 - Hand light changes of an area to the rule engine (manual turn-off, #49), to
   the lux jump meter (TK-956) and to the cloud capture; illuminance readings
   to the lux jump meter too
+- Hand a user's adjustment of a light already on (brightness, color
+  temperature, color, TK-991) to the cloud capture only, never to the rule
+  engine, the lux jump meter nor the area activity
 - Handle listener lifecycle (start/stop)
 """
 
@@ -19,7 +22,7 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.const import EVENT_STATE_CHANGED, STATE_ON
 from homeassistant.core import (
     Context,
     Event,
@@ -324,13 +327,22 @@ class EventListener:
         Forward a light state change of an area to _async_light_changed.
 
         Only a change from one valid state to another valid state of a light
-        assigned to an area goes through; attribute-only changes (brightness,
-        color) and changes to unavailable/unknown do not. A light change never
-        updates an area, never goes through the debounce and never evaluates
-        rules: area activity and lighting behave exactly as before.
+        assigned to an area goes through; changes to unavailable/unknown do
+        not. An attribute-only change of a light that stays on (brightness,
+        color temperature, color) goes to _route_light_adjustment instead,
+        the cloud capture alone (TK-991); any other attribute-only change is
+        dropped. Any change of state first drops the adjustment still pending
+        for that light. A light change never updates an area, never goes
+        through the debounce and never evaluates rules: area activity and
+        lighting behave exactly as before.
         """
         if old_state and old_state.state == new_state.state:
+            if new_state.state == STATE_ON and self.light_learning:
+                self._route_light_adjustment(entity_id, new_state, old_state, context)
             return
+
+        if self.light_learning:
+            self.light_learning.cancel_adjustment(entity_id)
 
         if not is_state_valid(new_state):
             _LOGGER.debug(
@@ -347,6 +359,38 @@ class EventListener:
             self._async_light_changed(entity_id, area_id, new_state, old_state, context)
         )
         task.add_done_callback(self._handle_task_exception)
+
+    @callback
+    def _route_light_adjustment(
+        self,
+        entity_id: str,
+        new_state: State,
+        old_state: State,
+        context: Context,
+    ) -> None:
+        """
+        Hand a user's adjustment of a light already on to the cloud capture.
+
+        Dropped when no user made it (Linus Brain's own commands and
+        automations carry no user_id), when the tracked attributes did not
+        change (a device update repeating its value) or when the light has no
+        area. Never reaches the rule engine, the lux jump meter nor the area
+        activity.
+        """
+        if self.light_learning is None:
+            return
+        if not self.light_learning._is_manual_action(context):
+            _LOGGER.debug(f"Ignoring adjustment of {entity_id}: no user")
+            return
+        if self.light_learning._build_state_dict(
+            old_state
+        ) == self.light_learning._build_state_dict(new_state):
+            _LOGGER.debug(f"Ignoring update of {entity_id}: no tracked change")
+            return
+        if not self.coordinator.area_manager.get_entity_area(entity_id):
+            _LOGGER.debug(f"Light {entity_id} has no area, ignoring its adjustment")
+            return
+        self.light_learning.adjustment_changed(entity_id, new_state, old_state, context)
 
     async def _async_light_changed(
         self,
@@ -503,6 +547,10 @@ class EventListener:
         cancelled_count = self._debounce_manager.cancel_all()
         if cancelled_count > 0:
             _LOGGER.debug(f"Cancelled {cancelled_count} pending debounced updates")
+
+        # A manual adjustment still within its window is dropped, never sent
+        if self.light_learning:
+            self.light_learning.cancel_all_adjustments()
 
         _LOGGER.info("Event listener stopped successfully")
 

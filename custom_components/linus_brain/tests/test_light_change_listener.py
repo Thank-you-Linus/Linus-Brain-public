@@ -12,10 +12,14 @@ Key responsibilities:
   the event's Context (id, parent_id, user_id), whatever its origin: a user,
   a parent command only, or neither
 - Negative cases: a light with no area, a non-light entity, an attribute-only
-  change and a change to an invalid state never reach it
-- A light change leaves the area activity, its pending timeout and the rule
-  evaluations exactly as they were; with the automatic lighting switch on, a
-  turn-off by someone else only suspends the area (#49, test_manual_light_off.py)
+  change and a change to an invalid state never reach it; the attribute-only
+  change of a user goes to the cloud capture alone after its window (TK-991),
+  unless the light goes unavailable first
+- A light change, or an adjustment of a light already on (TK-991), leaves the
+  area activity, its pending timeout and the rule evaluations exactly as they
+  were; an adjustment never reaches the rule engine nor the lux jump meter;
+  with the automatic lighting switch on, a turn-off by someone else only
+  suspends the area (#49, test_manual_light_off.py)
 - The capture sends exactly the fields it defines, and nothing at all without
   consent
 """
@@ -27,7 +31,7 @@ import pytest
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
-from ..const import CONF_CONTRACT_ACCEPTED
+from ..const import CONF_CONTRACT_ACCEPTED, LIGHT_ADJUSTMENT_WINDOW_SECONDS
 from . import test_degraded_mode as dm
 
 # Fixtures shared with the degraded-mode suite (same integration, same fake
@@ -44,6 +48,7 @@ MOTION_ID = dm.MOTION_ID
 LUX_ID = dm.LUX_ID
 USER_ID = dm.USER_ID
 ORPHAN_LIGHT_ID = "light.garage_lamp"
+PAST_WINDOW = LIGHT_ADJUSTMENT_WINDOW_SECONDS + 0.1
 
 # Fields LightLearning.capture_light_action puts in the payload: the cloud
 # receives these and nothing else
@@ -106,6 +111,16 @@ async def _toggle_with(hass: HomeAssistant, contexts: list[Context]) -> list[str
         await hass.async_block_till_done()
         states.append(state)
     return states
+
+
+async def _adjust_with(hass: HomeAssistant, contexts: list[Context]) -> None:
+    """Raise the brightness of the light, on, once per context (TK-991)."""
+    for context in contexts:
+        brightness = hass.states.get(LIGHT_ID).attributes.get("brightness", 0) + 20
+        hass.states.async_set(
+            LIGHT_ID, "on", {"brightness": brightness}, context=context
+        )
+        await hass.async_block_till_done()
 
 
 class TestLightChangesReachTheListener:
@@ -225,31 +240,56 @@ class TestLightChangesReachTheListener:
         config_entry,
         setup_entry,
         fake_cloud,
+        freezer,
         assert_no_unexpected_errors,
     ):
-        """Brightness alone, or a light going unavailable, is not a light change."""
+        """
+        Brightness alone, or a light going unavailable, is not a light change.
+
+        The user's brightness change goes to the cloud capture alone, after its
+        window (TK-991); a light going unavailable within the window drops it.
+        """
         degraded_hass.states.async_set(LIGHT_ID, "on", {"brightness": 100})
         assert await setup_entry("ok") is True
-        calls = _spy_light_hook(
-            dm._entry_data(degraded_hass, config_entry)["event_listener"]
-        )
+        data = dm._entry_data(degraded_hass, config_entry)
+        calls = _spy_light_hook(data["event_listener"])
         user = Context(user_id=USER_ID)
 
+        # Adjusted, then unavailable within the window: the gesture is dropped
         degraded_hass.states.async_set(
             LIGHT_ID, "on", {"brightness": 200}, context=user
         )
         await degraded_hass.async_block_till_done()
+        assert LIGHT_ID in data["light_learning"]._adjustments
         degraded_hass.states.async_set(LIGHT_ID, "unavailable", context=user)
         await degraded_hass.async_block_till_done()
+        assert data["light_learning"]._adjustments == {}
+        await dm._advance(degraded_hass, freezer, PAST_WINDOW)
 
         assert calls == []
         assert fake_cloud.received_light_actions == []
+
+        # Back on (a transition from unavailable, dropped), then adjusted: the
+        # adjustment reaches the cloud after its window, never the hook
+        degraded_hass.states.async_set(LIGHT_ID, "on", {"brightness": 100})
+        await degraded_hass.async_block_till_done()
+        degraded_hass.states.async_set(
+            LIGHT_ID, "on", {"brightness": 200}, context=user
+        )
+        await dm._advance(degraded_hass, freezer, PAST_WINDOW)
+
+        assert calls == []
+        sent = fake_cloud.received_light_actions
+        assert [row["action_type"] for row in sent] == ["brightness"]
+        assert sent[0]["old_state"]["brightness"] == 100
+        assert sent[0]["new_state"]["brightness"] == 200
         assert_no_unexpected_errors()
 
 
 class TestLightChangesLeaveTheAreaAlone:
     """A light change touches neither the activity, its timeout nor the rules."""
 
+    @pytest.mark.parametrize("mode", ["toggle", "adjust"])
     @pytest.mark.parametrize(
         ("motions", "timeout_pending"),
         [(("on",), False), (("on", "off"), True)],
@@ -265,8 +305,17 @@ class TestLightChangesLeaveTheAreaAlone:
         assert_no_unexpected_errors,
         motions,
         timeout_pending,
+        mode,
     ):
-        """Three light changes leave the activity, its timeout and the rules alone."""
+        """
+        Three light changes leave the activity, its timeout and the rules alone.
+
+        `toggle` flips the light; `adjust` changes the brightness of a light
+        already on (TK-991), then lets its window expire: the user's adjustment
+        is sent, and neither the rule engine nor the lux jump meter sees any.
+        """
+        if mode == "adjust":
+            degraded_hass.states.async_set(LIGHT_ID, "on", {"brightness": 100})
         assert await setup_entry("ok") is True
         data = dm._entry_data(degraded_hass, config_entry)
         tracker = data["activity_tracker"]
@@ -315,24 +364,66 @@ class TestLightChangesLeaveTheAreaAlone:
             if event.data.get("domain") == "light":
                 light_calls.append(event.data["service"])
 
+        handled: list[str] = []
+        jumps: list[str] = []
+        original_handle = rule_engine.handle_light_change
+        meter = listener.light_jump_meter
+        assert meter is not None
+        original_jump = meter.light_changed
+
+        def _spy_handle(entity_id, *args, **kwargs):
+            handled.append(entity_id)
+            return original_handle(entity_id, *args, **kwargs)
+
+        def _spy_jump(entity_id, *args, **kwargs):
+            jumps.append(entity_id)
+            return original_jump(entity_id, *args, **kwargs)
+
+        def _assert_area_untouched() -> None:
+            assert dict(tracker._area_states[AREA_ID]) == state_before
+            assert tracker._timeout_tasks.get(AREA_ID) is timeout_task
+            # No area debounce was armed: its deferred update would re-evaluate
+            # the activity and the rules a few seconds after the manual change
+            assert _debounce_state() == debounce_before
+            if timeout_pending:
+                assert not timeout_task.done()
+            assert area_updates == []
+            assert evaluations == []
+            assert light_calls == []
+
         unsubscribe = degraded_hass.bus.async_listen("call_service", _record_light_call)
         with (
             patch.object(coordinator, "async_send_area_update", _no_area_update),
             patch.object(rule_engine, "_async_evaluate_and_execute", _no_evaluation),
+            patch.object(rule_engine, "handle_light_change", _spy_handle),
+            patch.object(meter, "light_changed", _spy_jump),
         ):
-            await _toggle_with(degraded_hass, _three_contexts())
+            if mode == "toggle":
+                await _toggle_with(degraded_hass, _three_contexts())
+            else:
+                await _adjust_with(degraded_hass, _three_contexts())
+            _assert_area_untouched()
+
+            if mode == "adjust":
+                # The window expires: the user's adjustment goes to the cloud.
+                # With motion gone, the activity's own timeout (1 s) also falls
+                # due in that time, so the area is only re-checked with motion on.
+                await dm._advance(degraded_hass, freezer, PAST_WINDOW)
+                if not timeout_pending:
+                    _assert_area_untouched()
+                assert light_calls == []
         unsubscribe()
 
-        assert dict(tracker._area_states[AREA_ID]) == state_before
-        assert tracker._timeout_tasks.get(AREA_ID) is timeout_task
-        # No area debounce was armed: its deferred update would re-evaluate
-        # the activity and the rules a few seconds after the manual change
-        assert _debounce_state() == debounce_before
-        if timeout_pending:
-            assert not timeout_task.done()
-        assert area_updates == []
-        assert evaluations == []
-        assert light_calls == []
+        if mode == "toggle":
+            assert handled == [LIGHT_ID] * 3
+            assert jumps == [LIGHT_ID] * 3
+        else:
+            assert handled == []
+            assert jumps == []
+            sent = fake_cloud.received_light_actions
+            assert [row["action_type"] for row in sent] == ["brightness"]
+            assert sent[0]["old_state"]["brightness"] == 100
+            assert sent[0]["new_state"]["brightness"] == 120
         # The automatic lighting switch is off here: no suspension either (#49)
         assert rule_engine.area_manager.is_manual_off_suspended(AREA_ID) is False
         assert_no_unexpected_errors()

@@ -13,7 +13,7 @@ import aiohttp
 import pytest
 from homeassistant.core import Context, HomeAssistant, State
 
-from ..utils.light_learning import LightLearning
+from ..utils.light_learning import LightLearning, _color_temp_mireds
 
 
 @pytest.fixture
@@ -124,6 +124,112 @@ class TestDetermineActionType:
         old_state = State("light.kitchen", "on", {"brightness": 255})
         new_state = State("light.kitchen", "on", {"brightness": 255})
         assert light_learning._determine_action_type(new_state, old_state) == "turn_on"
+
+    def test_rgb_ct_light_in_color_temp_mode_is_color_temp(self, light_learning):
+        """A temperature change recomputes rgb/hs: color_temp mode decides (TK-991)."""
+        old_state = State(
+            "light.kitchen",
+            "on",
+            {
+                "color_mode": "color_temp",
+                "color_temp_kelvin": 4000,
+                "rgb_color": [255, 206, 166],
+                "hs_color": [27.2, 34.9],
+            },
+        )
+        new_state = State(
+            "light.kitchen",
+            "on",
+            {
+                "color_mode": "color_temp",
+                "color_temp_kelvin": 2500,
+                "rgb_color": [255, 159, 70],
+                "hs_color": [28.6, 72.5],
+            },
+        )
+        assert (
+            light_learning._determine_action_type(new_state, old_state) == "color_temp"
+        )
+
+    def test_rgb_ct_light_in_color_mode_stays_color(self, light_learning):
+        """Outside color_temp mode the rgb/hs change keeps classifying color."""
+        old_state = State(
+            "light.kitchen",
+            "on",
+            {"color_mode": "hs", "color_temp": 250, "hs_color": [0, 100]},
+        )
+        new_state = State(
+            "light.kitchen",
+            "on",
+            {"color_mode": "hs", "color_temp": 400, "hs_color": [120, 100]},
+        )
+        assert light_learning._determine_action_type(new_state, old_state) == "color"
+
+    def test_color_temp_mode_without_temperature_change_is_brightness(
+        self, light_learning
+    ):
+        """color_temp mode alone does not make a brightness change color_temp."""
+        old_state = State(
+            "light.kitchen",
+            "on",
+            {"color_mode": "color_temp", "color_temp_kelvin": 4000, "brightness": 50},
+        )
+        new_state = State(
+            "light.kitchen",
+            "on",
+            {"color_mode": "color_temp", "color_temp_kelvin": 4000, "brightness": 90},
+        )
+        assert (
+            light_learning._determine_action_type(new_state, old_state) == "brightness"
+        )
+
+    def test_kelvin_only_temperature_change_is_color_temp(self, light_learning):
+        """A light reporting kelvin only is read in mireds too."""
+        old_state = State("light.kitchen", "on", {"color_temp_kelvin": 4000})
+        new_state = State("light.kitchen", "on", {"color_temp_kelvin": 2500})
+        assert (
+            light_learning._determine_action_type(new_state, old_state) == "color_temp"
+        )
+
+
+class TestColorTempMireds:
+    """Tests for _color_temp_mireds (TK-991)."""
+
+    @pytest.mark.parametrize(
+        ("attributes", "expected"),
+        [
+            ({"color_temp": 300}, 300),
+            ({"color_temp": 300, "color_temp_kelvin": 2000}, 300),
+            ({"color_temp_kelvin": 4000}, 250),
+            ({"color_temp_kelvin": 2700}, 370),
+            ({"color_temp_kelvin": 0}, None),
+            ({"color_temp_kelvin": None}, None),
+            ({}, None),
+        ],
+        ids=[
+            "mireds",
+            "mireds_first",
+            "kelvin",
+            "kelvin_rounded",
+            "kelvin_zero",
+            "kelvin_none",
+            "none",
+        ],
+    )
+    def test_reads_mireds_or_derives_them(self, attributes, expected):
+        """color_temp first, else 1e6 / color_temp_kelvin when above zero."""
+        assert _color_temp_mireds(State("light.kitchen", "on", attributes)) == expected
+
+    def test_state_dict_carries_mireds_for_a_kelvin_light(self, light_learning):
+        """The payload keeps its color_temp field, in mireds, no kelvin."""
+        state = State(
+            "light.kitchen", "on", {"brightness": 10, "color_temp_kelvin": 4000}
+        )
+        assert light_learning._build_state_dict(state) == {
+            "state": "on",
+            "brightness": 10,
+            "color_temp": 250,
+        }
 
 
 class TestBuildStateDict:

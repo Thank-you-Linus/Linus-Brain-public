@@ -8,17 +8,61 @@ Key responsibilities:
 - Collect environmental context (presence, illuminance, sun elevation)
 - Format and send light actions to Supabase
 - Support for turn_on, turn_off, brightness, color_temp, color actions
+- Group the values of one manual adjustment of a light already on (a slider
+  dragged, TK-991) per light in a sliding window of
+  LIGHT_ADJUSTMENT_WINDOW_SECONDS, re-armed by each new value, then capture it
+  once: its state before the first value and its final value, through the same
+  path (payload, consent barrier, buffer) as the other manual actions. A
+  gesture back to where it started sends nothing; one still pending when the
+  light leaves "on" or the integration unloads is dropped, never sent.
+
+The color temperature always leaves in mireds (`color_temp`), read from
+`color_temp` or derived from `color_temp_kelvin` (_color_temp_mireds): the
+payload sent to the cloud keeps the same fields.
 """
 
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
-from homeassistant.core import Context, HomeAssistant, State
+from homeassistant.core import Context, HomeAssistant, State, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from ..const import IDENTITY_BLOCKING_STATES
+from ..const import IDENTITY_BLOCKING_STATES, LIGHT_ADJUSTMENT_WINDOW_SECONDS
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _color_temp_mireds(state: State) -> Any:
+    """
+    Return the color temperature of a light state in mireds, or None.
+
+    `color_temp` (mireds) when the state carries it, else derived from
+    `color_temp_kelvin` when that is above zero.
+    """
+    color_temp = state.attributes.get("color_temp")
+    if color_temp is not None:
+        return color_temp
+    kelvin = state.attributes.get("color_temp_kelvin")
+    if isinstance(kelvin, (int, float)) and kelvin > 0:
+        return round(1_000_000 / kelvin)
+    return None
+
+
+@dataclass
+class _Adjustment:
+    """A manual adjustment of a light still within its window."""
+
+    # State before the first value of the gesture, frozen
+    before: State
+    # Last value received
+    last: State
+    # Context of the last user event
+    context: Context
+    # Cancels the pending flush
+    cancel: Callable[[], None]
 
 
 class LightLearning:
@@ -45,6 +89,92 @@ class LightLearning:
         """
         self.hass = hass
         self.coordinator = coordinator
+        # Manual adjustments still within their window, per entity_id
+        self._adjustments: dict[str, _Adjustment] = {}
+
+    @callback
+    def adjustment_changed(
+        self,
+        entity_id: str,
+        new_state: State,
+        old_state: State,
+        context: Context,
+    ) -> None:
+        """
+        Record one value of a manual adjustment of a light already on.
+
+        The first value of a gesture freezes its state before; each value
+        replaces the last one and re-arms the window. The caller only passes
+        user events of a light of an area whose tracked attributes changed.
+
+        Args:
+            entity_id: The light entity ID
+            new_state: New state of the light (on)
+            old_state: Previous state of the light (on)
+            context: Context of the user event
+        """
+        pending = self._adjustments.get(entity_id)
+        if pending is not None:
+            pending.cancel()
+            before = pending.before
+        else:
+            before = old_state
+
+        adjustment = _Adjustment(
+            before=before,
+            last=new_state,
+            context=context,
+            cancel=lambda: None,
+        )
+
+        @callback
+        def _flush(_now: Any) -> None:
+            # This exact adjustment, not whatever holds the key when the task
+            # runs: a value arriving between this callback and its task
+            # replaces the entry and must wait for its own window
+            self.hass.async_create_task(self._async_flush(entity_id, adjustment))
+
+        adjustment.cancel = async_call_later(
+            self.hass, LIGHT_ADJUSTMENT_WINDOW_SECONDS, _flush
+        )
+        self._adjustments[entity_id] = adjustment
+
+    async def _async_flush(self, entity_id: str, adjustment: _Adjustment) -> None:
+        """
+        Capture the adjustment of a light once its window has expired.
+
+        Only the adjustment whose window expired removes and sends itself: one
+        that a newer value has since replaced (or that was dropped) sends
+        nothing, and the newer one keeps its own window.
+        """
+        if self._adjustments.get(entity_id) is not adjustment:
+            return
+        del self._adjustments[entity_id]
+        if self._build_state_dict(adjustment.before) == self._build_state_dict(
+            adjustment.last
+        ):
+            _LOGGER.debug(
+                f"Adjustment of {entity_id} back to where it started, not sent"
+            )
+            return
+        await self.capture_light_action(
+            entity_id, adjustment.last, adjustment.before, adjustment.context
+        )
+
+    @callback
+    def cancel_adjustment(self, entity_id: str) -> None:
+        """Drop the pending adjustment of a light, which is then never sent."""
+        adjustment = self._adjustments.pop(entity_id, None)
+        if adjustment is not None:
+            adjustment.cancel()
+            _LOGGER.debug(f"Pending adjustment of {entity_id} dropped")
+
+    @callback
+    def cancel_all_adjustments(self) -> None:
+        """Drop every pending adjustment (unload): none of them is sent."""
+        for adjustment in self._adjustments.values():
+            adjustment.cancel()
+        self._adjustments.clear()
 
     def get_pending_count(self) -> int:
         """
@@ -101,14 +231,24 @@ class LightLearning:
         old_brightness = old_state.attributes.get("brightness")
         new_brightness = new_state.attributes.get("brightness")
 
-        old_color_temp = old_state.attributes.get("color_temp")
-        new_color_temp = new_state.attributes.get("color_temp")
+        old_color_temp = _color_temp_mireds(old_state)
+        new_color_temp = _color_temp_mireds(new_state)
 
         old_rgb_color = old_state.attributes.get("rgb_color")
         new_rgb_color = new_state.attributes.get("rgb_color")
 
         old_hs_color = old_state.attributes.get("hs_color")
         new_hs_color = new_state.attributes.get("hs_color")
+
+        # A light that does both color and color temperature recomputes its
+        # rgb_color and hs_color when its temperature changes: in color_temp
+        # mode, the temperature decides first
+        if (
+            new_state.attributes.get("color_mode") == "color_temp"
+            and old_color_temp != new_color_temp
+            and new_color_temp is not None
+        ):
+            return "color_temp"
 
         if old_rgb_color != new_rgb_color and new_rgb_color is not None:
             return "color"
@@ -143,7 +283,7 @@ class LightLearning:
             if brightness is not None:
                 state_dict["brightness"] = brightness
 
-            color_temp = state.attributes.get("color_temp")
+            color_temp = _color_temp_mireds(state)
             if color_temp is not None:
                 state_dict["color_temp"] = color_temp
 

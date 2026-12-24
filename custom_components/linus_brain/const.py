@@ -127,6 +127,11 @@ LIGHT_JUMP_GROUP_SECONDS = 5
 LIGHT_JUMP_KEPT = 20
 LIGHT_JUMP_MIN_SAMPLES = 5
 LIGHT_JUMP_SAFETY_FACTOR = "1.25"
+# Manual adjustment of a light already on (brightness, color temperature, color,
+# TK-991): the values of one gesture (a slider dragged) are grouped per light in a
+# sliding window, re-armed by each new value; the final value goes to the cloud
+# this long after the last one
+LIGHT_ADJUSTMENT_WINDOW_SECONDS = 3
 # Delay before brightness turns the lights off, whatever the activity's timeout.
 # Default of the automatic lighting app's exit_delay_seconds (issue #50, at least 60 s)
 ENVIRONMENTAL_EXIT_DELAY_SECONDS = 300

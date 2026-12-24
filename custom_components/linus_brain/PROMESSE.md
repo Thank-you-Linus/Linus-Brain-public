@@ -80,6 +80,13 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
   Linus Brain : les hausses restent dans votre Home Assistant, rien ne part au cloud pour elle,
   contrat de confiance accepté ou non. L'entité d'activité affiche la marge appliquée et si elle est
   apprise ou celle par défaut.
+- **Réglages à la main envoyés au cloud** (`cloud_health`) : un changement de luminosité ou de
+  couleur d'une lumière déjà allumée (luminosité, température de couleur, couleur), fait à la main
+  sur une lumière d'une zone, part au cloud Linus avec vos autres gestes manuels sur les lumières,
+  seulement si le contrat de confiance est accepté. Un curseur que vous faites glisser part comme un
+  seul réglage, sa valeur finale, 3 secondes après le dernier mouvement. Les changements faits par
+  Linus Brain ou par une de vos automatisations ne partent pas. Un réglage que le cloud n'a pas reçu
+  attend son retour ; l'état de la connexion compte ceux en attente.
 - **Diagnostics et synchro** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`) : date de la dernière synchronisation, état de la connexion au cloud,
   erreurs, zones surveillées, déclenchements des règles, et un bouton pour synchroniser maintenant.
@@ -104,5 +111,6 @@ Ces fonctions ne sont **pas encore disponibles**. Elles ne sont pas promises pou
 - **Règles déduites de vos habitudes** : des automatisations proposées à partir de ce que fait
   réellement votre maison.
 - **Règles apprises de vos gestes manuels** : Linus Brain ne tire encore aucune règle de ce que vous
-  faites à la main sur vos lumières ; l'extinction à la main suspend l'éclairage automatique de la
-  zone (voir plus haut).
+  faites à la main sur vos lumières. Vos réglages de luminosité et de couleur partent désormais au
+  cloud (voir plus haut), mais Linus Brain ne s'en sert pas encore pour régler ses lumières ;
+  l'extinction à la main suspend l'éclairage automatique de la zone (voir plus haut).

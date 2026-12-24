@@ -70,6 +70,12 @@ In brackets, the name of the Home Assistant entity concerned.
   margin is computed locally by Linus Brain: the rises stay in your Home Assistant, nothing goes to
   the cloud for it, whether the trust contract is accepted or not. The activity entity shows the
   margin applied and whether it is learned or the default one.
+- **Adjustments made by hand go to the cloud** (`cloud_health`): a brightness or color change of a
+  light already on (brightness, color temperature, color), made by hand on a light of an area, goes
+  to the Linus cloud with your other manual light changes, only when the trust contract is accepted.
+  A slider you drag goes as one adjustment, its final value, 3 seconds after the last movement.
+  Changes made by Linus Brain or by one of your automations do not go. An adjustment the cloud did
+  not receive waits for its return; the connection state counts those waiting.
 - **Diagnostics and sync** (`last_sync`, `cloud_health`, `errors`, `monitored_areas`,
   `rule_engine`, `sync`): date of the last sync, state of the cloud connection, errors, monitored
   areas, rule triggers, and a button to sync now.
@@ -92,4 +98,6 @@ These features are **not available yet**. They are not promised for any given da
   the one you set in the options (the brightness margin is learned per area, see above).
 - **Rules inferred from your habits**: automations suggested from what your home actually does.
 - **Rules learned from your manual changes**: Linus Brain draws no rule yet from what you do by hand
-  with your lights; switching a light off by hand suspends the area's automatic lighting (see above).
+  with your lights. Your brightness and color adjustments now go to the cloud (see above), but Linus
+  Brain does not use them yet to set its lights; switching a light off by hand suspends the area's
+  automatic lighting (see above).
