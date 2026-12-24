@@ -218,5 +218,6 @@ This project is licensed under the MIT License - see the [license](https://githu
 ## 📞 Support
 
 - **Report a problem**: [public repository issues](https://github.com/Thank-you-Linus/Linus-Brain-public/issues)
+- **Test the beta**: [tester guide](https://github.com/Thank-you-Linus/Linus-Brain-public/blob/master/custom_components/linus_brain/TESTER-GUIDE.md)
 
 Created with ❤️ by [Thank-you-Linus](https://github.com/Thank-you-Linus) for the Home Assistant community.

@@ -114,5 +114,6 @@ Ce projet est sous licence MIT. Voir la [licence](https://github.com/Thank-you-L
 ## 📞 Support
 
 - **Signaler un problème** : [tickets du dépôt public](https://github.com/Thank-you-Linus/Linus-Brain-public/issues)
+- **Tester la beta** : [guide du testeur](https://github.com/Thank-you-Linus/Linus-Brain-public/blob/master/custom_components/linus_brain/GUIDE-TESTEUR.md)
 
 Créé avec ❤️ par [Thank-you-Linus](https://github.com/Thank-you-Linus) pour la communauté Home Assistant.
