@@ -14,6 +14,10 @@ Key responsibilities:
 - Hand a user's adjustment of a light already on (brightness, color
   temperature, color, TK-991) to the cloud capture only, never to the rule
   engine, the lux jump meter nor the area activity
+- Record Linus Brain's own light changes of an area (turn-on, turn-off,
+  brightness change, recognized by their Context) in the coordinator's
+  BrainActionLog, so the cloud capture marks the manual actions that correct
+  them (TK-992)
 - Handle listener lifecycle (start/stop)
 """
 
@@ -22,7 +26,7 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.const import EVENT_STATE_CHANGED, STATE_ON
+from homeassistant.const import EVENT_STATE_CHANGED, STATE_OFF, STATE_ON
 from homeassistant.core import (
     Context,
     Event,
@@ -32,6 +36,7 @@ from homeassistant.core import (
     split_entity_id,
 )
 
+from .brain_corrections import BRAIN_BRIGHTNESS, BRAIN_TURN_OFF, BRAIN_TURN_ON
 from .state_validator import is_state_valid
 from .timeout_manager import TimeoutManager
 
@@ -334,8 +339,11 @@ class EventListener:
         dropped. Any change of state first drops the adjustment still pending
         for that light. A light change never updates an area, never goes
         through the debounce and never evaluates rules: area activity and
-        lighting behave exactly as before.
+        lighting behave exactly as before. A change made by Linus Brain is
+        first recorded in its action log (_record_brain_action, TK-992).
         """
+        self._record_brain_action(entity_id, new_state, old_state, context)
+
         if old_state and old_state.state == new_state.state:
             if new_state.state == STATE_ON and self.light_learning:
                 self._route_light_adjustment(entity_id, new_state, old_state, context)
@@ -359,6 +367,55 @@ class EventListener:
             self._async_light_changed(entity_id, area_id, new_state, old_state, context)
         )
         task.add_done_callback(self._handle_task_exception)
+
+    @callback
+    def _record_brain_action(
+        self,
+        entity_id: str,
+        new_state: State,
+        old_state: State | None,
+        context: Context,
+    ) -> None:
+        """
+        Record a light change made by Linus Brain in its action log (TK-992).
+
+        off -> on is a turn_on, on -> off a turn_off, on -> on with another
+        brightness a brightness change, each with the id of the Brain call
+        that caused it: a brightness change of the same call as the area's
+        entry (a turn_on reaching its brightness) keeps that entry. Nothing is
+        recorded without a rule
+        engine, for a change Linus Brain did not cause (own_command_id), for a
+        missing or invalid state, for a light group (its members decide, as in
+        RuleEngine) or for a light without area.
+        """
+        rule_engine = self.coordinator.rule_engine
+        if rule_engine is None:
+            return
+        command_id = rule_engine.action_executor.own_command_id(context)
+        if command_id is None:
+            return
+        if old_state is None or not is_state_valid(new_state):
+            return
+        if new_state.attributes.get("entity_id"):
+            return
+        if old_state.state == STATE_OFF and new_state.state == STATE_ON:
+            kind = BRAIN_TURN_ON
+        elif old_state.state == STATE_ON and new_state.state == STATE_OFF:
+            kind = BRAIN_TURN_OFF
+        elif (
+            old_state.state == STATE_ON
+            and new_state.state == STATE_ON
+            and old_state.attributes.get("brightness")
+            != new_state.attributes.get("brightness")
+        ):
+            kind = BRAIN_BRIGHTNESS
+        else:
+            return
+        area_id = self.coordinator.area_manager.get_entity_area(entity_id)
+        if not area_id:
+            return
+        self.coordinator.brain_action_log.record(area_id, kind, command_id)
+        _LOGGER.debug(f"Linus Brain {kind} of {entity_id} recorded in {area_id}")
 
     @callback
     def _route_light_adjustment(

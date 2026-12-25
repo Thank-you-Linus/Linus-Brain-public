@@ -92,9 +92,9 @@ def _spy_capture(light_learning: Any) -> list[str]:
     calls: list[str] = []
     original = light_learning.capture_light_action
 
-    async def _spy(entity_id, new_state, old_state, context):
+    async def _spy(entity_id, new_state, old_state, context, **kwargs):
         calls.append(entity_id)
-        await original(entity_id, new_state, old_state, context)
+        await original(entity_id, new_state, old_state, context, **kwargs)
 
     light_learning.capture_light_action = _spy
     return calls

@@ -1089,6 +1089,7 @@ class SupabaseClient:
             "hour": 18,
             "day_of_week": 1,
             "is_manual": true,
+            "is_brain_correction": false,
             "context_id": "ha_event_context_id"
         }
 

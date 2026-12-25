@@ -68,6 +68,7 @@ CAPTURED_FIELDS = {
     "hour",
     "day_of_week",
     "is_manual",
+    "is_brain_correction",
     "context_id",
 }
 

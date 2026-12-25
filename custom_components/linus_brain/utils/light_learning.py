@@ -17,6 +17,11 @@ Key responsibilities:
   path (payload, consent barrier, buffer) as the other manual actions. A
   gesture back to where it started sends nothing; one still pending when the
   light leaves "on" or the integration unloads is dropped, never sent.
+- Mark each manual action sent with `is_brain_correction` (TK-992): whether
+  it goes against Linus Brain's last light action in its area, within
+  BRAIN_CORRECTION_WINDOW_SECONDS (coordinator.brain_action_log). A turn-on or
+  turn-off is compared at the time it is captured; a grouped adjustment at the
+  time of its first value (`started_at`), not at its send 3 s later.
 
 The color temperature always leaves in mireds (`color_temp`), read from
 `color_temp` or derived from `color_temp_kelvin` (_color_temp_mireds): the
@@ -68,6 +73,8 @@ class _Adjustment:
     last: State
     # Context of the last user event
     context: Context
+    # Time of the first value of the gesture on the BrainActionLog clock, frozen
+    started_at: float
     # Cancels the pending flush
     cancel: Callable[[], None]
 
@@ -124,13 +131,16 @@ class LightLearning:
         if pending is not None:
             pending.cancel()
             before = pending.before
+            started_at = pending.started_at
         else:
             before = old_state
+            started_at = self.coordinator.brain_action_log.now()
 
         adjustment = _Adjustment(
             before=before,
             last=new_state,
             context=context,
+            started_at=started_at,
             cancel=lambda: None,
         )
 
@@ -165,7 +175,11 @@ class LightLearning:
             )
             return
         await self.capture_light_action(
-            entity_id, adjustment.last, adjustment.before, adjustment.context
+            entity_id,
+            adjustment.last,
+            adjustment.before,
+            adjustment.context,
+            at=adjustment.started_at,
         )
 
     @callback
@@ -325,6 +339,7 @@ class LightLearning:
         new_state: State,
         old_state: State | None,
         context: Context,
+        at: float | None = None,
     ) -> None:
         """
         Capture a light action with environmental context and send to Supabase.
@@ -337,6 +352,9 @@ class LightLearning:
             new_state: New state of the light
             old_state: Previous state of the light (may be None)
             context: Event context containing user_id and other metadata
+            at: When the action started, on the BrainActionLog clock, to tell
+                whether it corrects Linus Brain (default: now); a grouped
+                adjustment passes the time of its first value
         """
         try:
             # Check if this is a manual action
@@ -379,6 +397,11 @@ class LightLearning:
                 return
 
             area_name = area.name
+
+            # Does it undo Linus Brain's last light action in this area?
+            is_brain_correction = self.coordinator.brain_action_log.is_correction(
+                area_id, action_type, at
+            )
 
             # Collect environmental context
             presence_detected = self.coordinator.area_manager.get_area_presence_binary(
@@ -434,6 +457,7 @@ class LightLearning:
                 "hour": hour,
                 "day_of_week": day_of_week,
                 "is_manual": is_manual,
+                "is_brain_correction": is_brain_correction,
                 "context_id": context.id,
             }
 

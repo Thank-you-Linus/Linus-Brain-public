@@ -156,6 +156,10 @@ LIGHT_JUMP_SAFETY_FACTOR = "1.25"
 # sliding window, re-armed by each new value; the final value goes to the cloud
 # this long after the last one
 LIGHT_ADJUSTMENT_WINDOW_SECONDS = 3
+# A manual light action corrects Linus Brain when it goes against Brain's last
+# light action in the same area at most this long before it (TK-992, fixed, not
+# configurable); the promise says "10 minutes"
+BRAIN_CORRECTION_WINDOW_SECONDS = 600
 # Delay before brightness turns the lights off, whatever the activity's timeout.
 # Default of the automatic lighting app's exit_delay_seconds (issue #50, at least 60 s)
 ENVIRONMENTAL_EXIT_DELAY_SECONDS = 300

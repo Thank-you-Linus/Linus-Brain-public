@@ -27,6 +27,7 @@ from .const import (
 from .utils.activity_tracker import ActivityTracker
 from .utils.app_storage import AppStorage
 from .utils.area_manager import AreaManager
+from .utils.brain_corrections import BrainActionLog
 from .utils.condition_evaluator import ConditionEvaluator
 from .utils.consent import category_accepted
 from .utils.entity_resolver import EntityResolver
@@ -179,6 +180,10 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
 
         # Learned light actions awaiting delivery to the cloud (survives restarts)
         self.light_action_buffer = LightActionBuffer(hass)
+
+        # Linus Brain's last light action per area, in memory only, to mark
+        # the manual actions that correct it (TK-992)
+        self.brain_action_log = BrainActionLog()
 
         # Last triggered rules tracking (area_id -> rule_info)
         self.last_rules: dict[str, dict[str, Any]] = {}

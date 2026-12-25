@@ -113,4 +113,6 @@ Ces fonctions ne sont **pas encore disponibles**. Elles ne sont pas promises pou
 - **Règles apprises de vos gestes manuels** : Linus Brain ne tire encore aucune règle de ce que vous
   faites à la main sur vos lumières. Vos réglages de luminosité et de couleur partent désormais au
   cloud (voir plus haut), mais Linus Brain ne s'en sert pas encore pour régler ses lumières ;
-  l'extinction à la main suspend l'éclairage automatique de la zone (voir plus haut).
+  l'extinction à la main suspend l'éclairage automatique de la zone (voir plus haut). Chaque geste
+  manuel envoyé au cloud indique s'il défait une action de Linus Brain faite dans la même zone au
+  plus 10 minutes plus tôt : c'est ce qui permettra à Linus d'apprendre de vos corrections.

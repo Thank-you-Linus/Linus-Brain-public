@@ -100,4 +100,6 @@ These features are **not available yet**. They are not promised for any given da
 - **Rules learned from your manual changes**: Linus Brain draws no rule yet from what you do by hand
   with your lights. Your brightness and color adjustments now go to the cloud (see above), but Linus
   Brain does not use them yet to set its lights; switching a light off by hand suspends the area's
-  automatic lighting (see above).
+  automatic lighting (see above). Each manual change sent to the cloud says whether it undoes an
+  action of Linus Brain made in the same area at most 10 minutes earlier: this is what will let Linus
+  learn from your corrections.
