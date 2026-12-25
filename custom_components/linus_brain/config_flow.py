@@ -6,6 +6,13 @@ integration. Nothing is typed but the consent: the cloud destination is fixed by
 the integration (const.SUPABASE_URL), and the only step is the versioned trust
 contract. A reauth flow asks for that consent again when an entry lacks it.
 
+Consent per data category (TK-996): the consent, reauth_confirm and options
+forms show one box per refusable category (utils.consent.refusable_categories),
+generated in a loop, unticked by default at install. The answers are stored in
+entry.data[CONF_CONSENT_CATEGORIES], next to the contract consent; a box
+unticked after being accepted also stamps its withdrawal time in
+entry.data[CONF_CONSENT_WITHDRAWN_AT], in the same update.
+
 Uniqueness: one entry per Home Assistant installation. The unique_id is the
 installation id (homeassistant.helpers.instance_id, core.uuid; see
 CONFIG_ENTRY_UNIQUE_ID_BASIS), read without any network request.
@@ -22,6 +29,7 @@ from homeassistant.helpers import instance_id as ha_instance_id
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_CONSENT_CATEGORIES,
     CONF_CONTRACT_ACCEPTED,
     CONF_CONTRACT_ACCEPTED_AT,
     CONF_CONTRACT_VERSION,
@@ -32,6 +40,7 @@ from .const import (
     CONF_OCCUPIED_THRESHOLD,
     CONF_PRESENCE_DETECTION_CONFIG,
     CONF_USE_SUN_ELEVATION,
+    CONFIG_ENTRY_MINOR_VERSION,
     CONFIG_ENTRY_VERSION,
     CONTRACT_SITE,
     CONTRACT_VERSION,
@@ -40,8 +49,60 @@ from .const import (
     DOMAIN,
     PRESENCE_DETECTION_OPTIONS,
 )
+from .utils.consent import refusable_categories, with_withdrawals
 
 _LOGGER = logging.getLogger(__name__)
+
+# Prefix of the form field of a data category box (consent_<category>)
+CONSENT_FIELD_PREFIX = "consent_"
+
+
+def _consent_category_fields(current: Mapping[str, Any]) -> dict[Any, Any]:
+    """
+    Build one box per refusable data category, from the live registry.
+
+    Args:
+        current: Categories stored in the entry ({} at install: every box
+            unticked)
+
+    Returns:
+        Schema fields consent_<category>: bool, ticked only when the entry
+        holds True for the category
+    """
+    return {
+        vol.Optional(
+            f"{CONSENT_FIELD_PREFIX}{category}",
+            default=current.get(category) is True,
+        ): bool
+        for category in refusable_categories()
+    }
+
+
+def _merge_consent_categories(
+    current: Mapping[str, Any], user_input: Mapping[str, Any]
+) -> dict[str, bool]:
+    """
+    Merge the boxes of a form into the categories stored in the entry.
+
+    Args:
+        current: Categories stored in the entry
+        user_input: Submitted form
+
+    Returns:
+        The stored categories, each box of the registry overriding its own
+    """
+    merged = dict(current)
+    for category in refusable_categories():
+        merged[category] = (
+            user_input.get(f"{CONSENT_FIELD_PREFIX}{category}", False) is True
+        )
+    return merged
+
+
+def _stored_categories(data: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the categories stored in an entry's data ({} if none)."""
+    categories = data.get(CONF_CONSENT_CATEGORIES)
+    return categories if isinstance(categories, Mapping) else {}
 
 
 def _build_options(user_input: dict[str, Any]) -> dict[str, Any]:
@@ -83,6 +144,7 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """
 
     VERSION = CONFIG_ENTRY_VERSION
+    MINOR_VERSION = CONFIG_ENTRY_MINOR_VERSION
 
     @staticmethod
     def async_get_options_flow(
@@ -109,13 +171,20 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._abort_if_unique_id_configured()
         return await self.async_step_consent()
 
-    def _show_consent_form(self, step_id: str, errors: dict[str, str]) -> Any:
+    def _show_consent_form(
+        self,
+        step_id: str,
+        errors: dict[str, str],
+        current: Mapping[str, Any] | None = None,
+    ) -> Any:
         """
         Show the trust contract form, shared by consent and reauth_confirm.
 
         Args:
             step_id: Step showing the form
             errors: Errors to display
+            current: Categories already stored in the entry (reauth), None at
+                install: every category box unticked
 
         Returns:
             FlowResult showing the form
@@ -123,7 +192,10 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id=step_id,
             data_schema=vol.Schema(
-                {vol.Required("accept_contract", default=False): bool}
+                {
+                    vol.Required("accept_contract", default=False): bool,
+                    **_consent_category_fields(current or {}),
+                }
             ),
             errors=errors,
             # Each translation adds its own page path to the site (see
@@ -138,8 +210,10 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """
         Ask for the explicit acceptance of the versioned trust contract.
 
-        The config entry is only created once the box is ticked, and stores the
-        accepted version and the acceptance date in its data.
+        The config entry is only created once the contract box is ticked, and
+        stores the accepted version, the acceptance date and the answer of each
+        data category box in its data. The category boxes are optional: only
+        the contract box is required.
 
         Args:
             user_input: Dictionary containing the consent box, None on first display
@@ -157,6 +231,9 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_CONTRACT_ACCEPTED: True,
                         CONF_CONTRACT_VERSION: CONTRACT_VERSION,
                         CONF_CONTRACT_ACCEPTED_AT: dt_util.utcnow().isoformat(),
+                        CONF_CONSENT_CATEGORIES: _merge_consent_categories(
+                            {}, user_input
+                        ),
                     },
                     options=_build_options({}),
                 )
@@ -205,7 +282,12 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if entry is None:
                     return self.async_abort(reason="reauth_entry_missing")
                 data = {
-                    **entry.data,
+                    **with_withdrawals(
+                        entry.data,
+                        _merge_consent_categories(
+                            _stored_categories(entry.data), user_input
+                        ),
+                    ),
                     CONF_CONTRACT_ACCEPTED: True,
                     CONF_CONTRACT_VERSION: CONTRACT_VERSION,
                 }
@@ -219,7 +301,9 @@ class LinusBrainConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_update_reload_and_abort(entry, data=data)
             errors["base"] = "consent_required"
 
-        return self._show_consent_form("reauth_confirm", errors)
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        current = _stored_categories(entry.data) if entry is not None else {}
+        return self._show_consent_form("reauth_confirm", errors, current)
 
     async def async_step_import(self, import_config: dict[str, Any]) -> Any:
         """
@@ -249,7 +333,12 @@ class LinusBrainOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
         """
-        Manage the options.
+        Manage the options, and the consent per data category.
+
+        The category boxes are stored in the entry's data, never in its
+        options: data and options are written by a single update, so the
+        update listener runs once (and reloads nothing when only the
+        categories changed, TK-996).
 
         Args:
             user_input: User input for options
@@ -258,7 +347,23 @@ class LinusBrainOptionsFlow(config_entries.OptionsFlow):
             FlowResult for options
         """
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            fields = {
+                f"{CONSENT_FIELD_PREFIX}{category}"
+                for category in refusable_categories()
+            }
+            options = {
+                key: value for key, value in user_input.items() if key not in fields
+            }
+            data = with_withdrawals(
+                self.config_entry.data,
+                _merge_consent_categories(
+                    _stored_categories(self.config_entry.data), user_input
+                ),
+            )
+            self.hass.config_entries.async_update_entry(
+                self.config_entry, data=data, options=options
+            )
+            return self.async_create_entry(title="", data=options)
 
         # Get current option values
         current_use_sun = self.config_entry.options.get(CONF_USE_SUN_ELEVATION, True)
@@ -318,6 +423,9 @@ class LinusBrainOptionsFlow(config_entries.OptionsFlow):
                         CONF_ENVIRONMENTAL_CHECK_INTERVAL,
                         default=current_environmental_check_interval,
                     ): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
+                    **_consent_category_fields(
+                        _stored_categories(self.config_entry.data)
+                    ),
                 }
             ),
             description_placeholders={

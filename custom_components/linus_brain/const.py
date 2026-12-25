@@ -35,6 +35,9 @@ CONFIG_ENTRY_UNIQUE_ID_BASIS = "ha_installation_id"
 
 # Config entry version: 2 drops the typed Supabase URL and key (TK-194)
 CONFIG_ENTRY_VERSION = 2
+# Minor version: 2 adds the consent per data category (TK-996,
+# CONF_CONSENT_CATEGORIES)
+CONFIG_ENTRY_MINOR_VERSION = 2
 
 # Configuration keys
 # Legacy (config entry v1 only): read by the v1 -> v2 migration, never written
@@ -54,6 +57,27 @@ CONF_CONTRACT_ACCEPTED = "contract_accepted"
 CONF_CONTRACT_VERSION = "contract_version"
 CONF_CONTRACT_ACCEPTED_AT = "contract_accepted_at"
 CONTRACT_VERSION = "1"
+# Consent per data category (TK-996), next to the contract consent:
+# entry.data[CONF_CONSENT_CATEGORIES] = {category: bool}. A category absent
+# from it is refused; read it only through utils.consent.category_accepted.
+CONF_CONSENT_CATEGORIES = "consent_categories"
+# When the home last withdrew a category (TK-996), next to the categories:
+# entry.data[CONF_CONSENT_WITHDRAWN_AT] = {category: ISO datetime (UTC)}.
+# Written by the same entry update as the withdrawal, so it is as durable as
+# the refusal itself: a light action buffered at or before it never leaves,
+# even when the purge of the buffer could not be saved. Read it only through
+# utils.consent.category_withdrawn_at.
+CONF_CONSENT_WITHDRAWN_AT = "consent_withdrawn_at"
+# Categories the home may refuse without losing the integration. The identity,
+# the sign of life (last seen), the reads and the connection metadata are
+# needed by the cloud service: they are never in this registry. The registry
+# drives the boxes of the config and options flows and their translation keys
+# (consent_<category>). A category added later (energy, for instance) starts
+# unticked, existing entries included, until the home accepts it.
+# The measured brightness rise left the registry with TK-990: the margin is
+# learned locally, nothing of it is sent.
+CONSENT_MANUAL_ACTIONS = "manual_actions"
+CONSENT_CATEGORIES_REFUSABLE = (CONSENT_MANUAL_ACTIONS,)
 # One page per language, linked by the translation of the user's language:
 # fr.json links the French page, en.json the English one, and Home Assistant
 # falls back to English for any language without its own translation, so every

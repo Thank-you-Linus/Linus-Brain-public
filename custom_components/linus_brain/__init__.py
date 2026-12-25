@@ -7,7 +7,8 @@ automation rules based on AI analysis.
 
 Main responsibilities:
 - Initialize the integration (cloud destination fixed by the integration)
-- Migrate config entries v1 (typed Supabase URL and key) to v2
+- Migrate config entries v1 (typed Supabase URL and key) to v2, then 2.1 to
+  2.2 (consent per data category, TK-996)
 - Set up the data coordinator for state management
 - Register event listeners for entity state changes
 - Load diagnostic sensor platforms
@@ -30,9 +31,13 @@ if TYPE_CHECKING:
     from homeassistant.helpers.entity_registry import RegistryEntry
 
 from .const import (
+    CONF_CONSENT_CATEGORIES,
+    CONF_CONSENT_WITHDRAWN_AT,
     CONF_CONTRACT_ACCEPTED,
     CONF_SUPABASE_URL,
+    CONFIG_ENTRY_MINOR_VERSION,
     CONFIG_ENTRY_VERSION,
+    CONSENT_MANUAL_ACTIONS,
     DOMAIN,
     IDENTITY_BLOCKING_STATES,
     LEGACY_CREDENTIAL_KEYS,
@@ -43,6 +48,7 @@ from .const import (
 from .coordinator import LinusBrainCoordinator
 from .services import async_setup_services, async_unload_services
 from .utils.cloud_recovery import CloudRecoveryManager
+from .utils.consent import category_accepted, category_withdrawn_at
 from .utils.event_listener import EventListener
 from .utils.insights_manager import InsightsManager
 from .utils.learning_phase import async_setup_learning_phase
@@ -53,6 +59,17 @@ from .utils.rule_engine import RuleEngine
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SENSOR, Platform.SWITCH]
+
+# Categories an entry consented before TK-996 (one box for the whole contract)
+# is read as having accepted. FROZEN: never read from the live registry
+# (const.CONSENT_CATEGORIES_REFUSABLE), so a category added later (energy, for
+# instance) stays absent, hence refused, until the home accepts it. The
+# measured brightness rise, also announced by contract v1, is no longer sent
+# since TK-990 (margin learned locally): it is not a category any more.
+BETA_CONSENT_CATEGORIES = ("manual_actions",)
+
+# hass.data[DOMAIN][entry_id] key of what a change of the entry must reload
+RELOAD_SIGNATURE_KEY = "reload_signature"
 
 
 async def async_migrate_device_areas(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -416,6 +433,11 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     keeps its date but loses the consent (it covered the Linus cloud only),
     so nothing goes to the Linus cloud before it is accepted again.
 
+    2.1 -> 2.2 (TK-996): the consent per data category is added. An entry
+    whose contract is accepted gets every category of BETA_CONSENT_CATEGORIES
+    (frozen list), an entry without it gets none. The contract consent, its
+    version and its date are copied as is; no reauth is asked.
+
     Args:
         hass: Home Assistant instance
         entry: Config entry to migrate
@@ -459,7 +481,45 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         _LOGGER.info("Linus Brain entry migrated to version 2 (no URL nor key)")
 
+    if (
+        entry.version == CONFIG_ENTRY_VERSION
+        and entry.minor_version < CONFIG_ENTRY_MINOR_VERSION
+    ):
+        data = dict(entry.data)
+        data[CONF_CONSENT_CATEGORIES] = (
+            dict.fromkeys(BETA_CONSENT_CATEGORIES, True)
+            if data.get(CONF_CONTRACT_ACCEPTED) is True
+            else {}
+        )
+        hass.config_entries.async_update_entry(
+            entry, data=data, minor_version=CONFIG_ENTRY_MINOR_VERSION
+        )
+        _LOGGER.info(
+            "Linus Brain entry migrated to version 2.2 (consent per data category)"
+        )
+
     return True
+
+
+def _reload_signature(entry: ConfigEntry) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    What a change of the entry must reload: everything but the categories.
+
+    Args:
+        entry: Config entry
+
+    Returns:
+        (options, data without CONF_CONSENT_CATEGORIES nor
+        CONF_CONSENT_WITHDRAWN_AT)
+    """
+    return (
+        dict(entry.options),
+        {
+            key: value
+            for key, value in entry.data.items()
+            if key not in (CONF_CONSENT_CATEGORIES, CONF_CONSENT_WITHDRAWN_AT)
+        },
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -572,6 +632,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     await coordinator.light_action_buffer.async_load()
+    # A refused category: an action buffered before the refusal never leaves,
+    # even when an earlier purge could not be saved and the category was
+    # accepted again since (its withdrawal mark is persisted with the entry)
+    if not category_accepted(entry, CONSENT_MANUAL_ACTIONS):
+        await coordinator.light_action_buffer.async_purge()
+    else:
+        await coordinator.light_action_buffer.async_drop_queued_before(
+            category_withdrawn_at(entry, CONSENT_MANUAL_ACTIONS)
+        )
     light_learning = LightLearning(hass, coordinator)
 
     # Cloud recovery manager: sole owner of the degraded -> nominal transition
@@ -664,6 +733,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "activity_tracker": coordinator.activity_tracker,
         "insights_manager": insights_manager,
         "cloud_recovery": cloud_recovery,
+        RELOAD_SIGNATURE_KEY: _reload_signature(entry),
     }
 
     # Register services (only once, not per config entry)
@@ -826,9 +896,31 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
+async def _apply_consent_change(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """
+    Apply a change of the consent per data category, without any reload.
+
+    The senders read the live entry.data on every request (TK-996), so only
+    the buffer of light actions is left: a refused manual_actions empties it.
+
+    Args:
+        hass: Home Assistant instance
+        entry: Config entry whose categories changed
+    """
+    _LOGGER.info("Consent per data category updated, applied without reload")
+    if category_accepted(entry, CONSENT_MANUAL_ACTIONS):
+        return
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    await coordinator.light_action_buffer.async_purge()
+
+
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """
     Reload the config entry after an update of its options or data.
+
+    A change of the consent per data category alone (TK-996) reloads nothing:
+    it is applied in place by _apply_consent_change. Any other change of the
+    options or the data (the reauth included) reloads as before.
 
     The reload goes through Home Assistant's config entry manager, which
     unloads then sets up the entry under its reload lock: two reloads asked at
@@ -841,5 +933,9 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         hass: Home Assistant instance
         entry: Config entry to reload
     """
+    loaded = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    if loaded.get(RELOAD_SIGNATURE_KEY) == _reload_signature(entry):
+        await _apply_consent_change(hass, entry)
+        return
     _LOGGER.info("Reloading Linus Brain integration")
     hass.config_entries.async_schedule_reload(entry.entry_id)

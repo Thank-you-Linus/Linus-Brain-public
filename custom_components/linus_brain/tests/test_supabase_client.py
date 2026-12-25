@@ -12,6 +12,9 @@ And the availability contract:
 - is_available() follows the last exchange
 - The circuit breaker stops the I/O once the backend is down
 - An unreachable backend logs no ERROR record
+
+And the consent per data category (TK-996): a refused category, or a category
+given to a client without category_allowed, is skipped without any I/O.
 """
 
 import json
@@ -24,7 +27,13 @@ import aiohttp
 import pytest
 from freezegun import freeze_time
 
+from ..const import (
+    CONF_CONSENT_CATEGORIES,
+    CONF_CONTRACT_ACCEPTED,
+    CONSENT_MANUAL_ACTIONS,
+)
 from ..utils import supabase_client as supabase_client_module
+from ..utils.consent import category_accepted
 from ..utils.supabase_client import (
     CIRCUIT_COOLDOWN_SECONDS,
     FAILURE_THRESHOLD,
@@ -102,7 +111,14 @@ class _UndecodableResponse(_FakeResponse):
         return b"<html>not json</html>"
 
 
-def _make_client(gets=None, posts=None, patches=None) -> SupabaseClient:
+def _allow_every_category(category: str) -> bool:
+    """Accept every data category (the home ticked every box, TK-996)."""
+    return True
+
+
+def _make_client(
+    gets=None, posts=None, patches=None, category_allowed=_allow_every_category
+) -> SupabaseClient:
     """
     Build a SupabaseClient whose aiohttp session is fully mocked.
 
@@ -111,6 +127,8 @@ def _make_client(gets=None, posts=None, patches=None) -> SupabaseClient:
         posts: Responses returned by successive session.post() calls
             (auth/v1 POSTs included)
         patches: Responses returned by successive session.patch() calls
+        category_allowed: Consent per data category given to the client
+            (every category accepted by default; None refuses them all)
 
     Returns:
         A client that never touches the network
@@ -118,7 +136,12 @@ def _make_client(gets=None, posts=None, patches=None) -> SupabaseClient:
     with patch.object(
         supabase_client_module, "async_get_clientsession", return_value=MagicMock()
     ):
-        client = SupabaseClient(MagicMock(), "https://demo.supabase.co", "test-key")
+        client = SupabaseClient(
+            MagicMock(),
+            "https://demo.supabase.co",
+            "test-key",
+            category_allowed=category_allowed,
+        )
 
     session = MagicMock()
     session.get = MagicMock(side_effect=list(gets or []))
@@ -703,3 +726,119 @@ class TestAsyncPing:
         await client.async_ping()
 
         assert [r for r in caplog.records if r.levelname == "ERROR"] == []
+
+
+def _entry(categories: dict | None, contract: bool = True) -> MagicMock:
+    """A config entry double holding a contract consent and its categories."""
+    entry = MagicMock()
+    entry.data = {
+        CONF_CONTRACT_ACCEPTED: contract,
+        CONF_CONSENT_CATEGORIES: categories,
+    }
+    return entry
+
+
+def _consent_of(entry: MagicMock):
+    """The category_allowed callable the coordinator gives the client."""
+    return lambda category: category_accepted(entry, category)
+
+
+class TestConsentPerCategory:
+    """A refused data category is skipped in _send, without any I/O (TK-996)."""
+
+    def test_skip_reason_refused_category_logs_at_debug(self, caplog):
+        caplog.set_level(logging.DEBUG, logger=LOGGER_UNDER_TEST)
+        client = _make_client(category_allowed=lambda category: False)
+
+        assert client._skip_reason("op", CONSENT_MANUAL_ACTIONS) == "category refused"
+        records = [r for r in caplog.records if "category" in r.getMessage()]
+        assert [r.levelname for r in records] == ["DEBUG"]
+
+    def test_skip_reason_without_callable_fails_closed(self):
+        """A category given to a client without category_allowed is refused."""
+        client = _make_client(category_allowed=None)
+
+        assert client.category_allowed(CONSENT_MANUAL_ACTIONS) is False
+        assert client._skip_reason("op", CONSENT_MANUAL_ACTIONS) == "category refused"
+
+    def test_skip_reason_without_category_is_not_a_consent_matter(self):
+        """Identity, sign of life and reads carry no category: never refused."""
+        client = _make_client(category_allowed=None)
+
+        assert client._skip_reason("op") is None
+
+    def test_disabled_cloud_comes_first(self):
+        client = _make_client(category_allowed=lambda category: False)
+        client.cloud_enabled = False
+
+        assert client._skip_reason("op", CONSENT_MANUAL_ACTIONS) == "cloud disabled"
+
+    def test_only_true_accepts(self):
+        """A truthy non-True answer is not an acceptance."""
+        client = _make_client(category_allowed=lambda category: "yes")
+
+        assert client.category_allowed(CONSENT_MANUAL_ACTIONS) is False
+
+    async def test_refused_manual_actions_sends_no_light_action(self):
+        entry = _entry({"manual_actions": False})
+        client = _make_client(
+            posts=[_FakeResponse(201)], category_allowed=_consent_of(entry)
+        )
+
+        assert await client.send_light_action({"entity_id": "light.x"}) is False
+        client.session.post.assert_not_called()
+
+    async def test_unused_rule_push_is_always_refused(self):
+        """local_rules is outside the registry: refused even with all boxes ticked."""
+        entry = _entry({"manual_actions": True})
+        client = _make_client(
+            posts=[_FakeResponse(200, {})], category_allowed=_consent_of(entry)
+        )
+        rules = [
+            {
+                "area_id": "salon",
+                "area_name": "Salon",
+                "activity_rules": {
+                    "movement": {"conditions": [], "actions": [], "logic": "and"}
+                },
+            }
+        ]
+
+        assert await client.push_rules_for_instance("inst-1", rules) is False
+        client.session.post.assert_not_called()
+
+    async def test_accepted_category_is_sent(self):
+        entry = _entry({"manual_actions": True})
+        client = _make_client(
+            posts=[_FakeResponse(201, body=b"")], category_allowed=_consent_of(entry)
+        )
+
+        assert await client.send_light_action({"entity_id": "light.x"}) is True
+        client.session.post.assert_called_once()
+
+    async def test_a_change_of_the_entry_applies_at_the_next_send(self):
+        """category_allowed is read on every request, never cached."""
+        entry = _entry({"manual_actions": True})
+        client = _make_client(
+            posts=[_FakeResponse(201, body=b""), _FakeResponse(201, body=b"")],
+            category_allowed=_consent_of(entry),
+        )
+        assert await client.send_light_action({"entity_id": "light.x"}) is True
+
+        entry.data = {
+            CONF_CONTRACT_ACCEPTED: True,
+            CONF_CONSENT_CATEGORIES: {"manual_actions": False},
+        }
+
+        assert await client.send_light_action({"entity_id": "light.x"}) is False
+        assert client.session.post.call_count == 1
+
+    async def test_needed_writes_ignore_the_categories(self):
+        """The sign of life still goes when every category is refused."""
+        entry = _entry({})
+        client = _make_client(
+            patches=[_FakeResponse(204)], category_allowed=_consent_of(entry)
+        )
+
+        assert await client.update_instance_last_seen("inst-1") is True
+        client.session.patch.assert_called_once()

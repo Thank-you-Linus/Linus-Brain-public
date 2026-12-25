@@ -6,12 +6,14 @@ Tests the local buffering of unacknowledged light actions:
 - Load (empty, persisted, corrupted store)
 - Replay semantics (ack-only removal, attempts cap, no blocking, re-entrancy)
 - Synchronous, side-effect free pending counter
+- Purge when the home refuses manual_actions (TK-996)
 """
 
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.util import dt as dt_util
 
 from ..const import (
     LIGHT_ACTION_BUFFER_MAX_ATTEMPTS,
@@ -228,3 +230,148 @@ class TestReplay:
         mock_store.async_save.side_effect = None
         await buffer.async_enqueue(_payload(2))
         assert await buffer.async_replay_pending(AsyncMock(return_value=True)) == 1
+
+
+class TestPurge:
+    """Tests for async_purge() (manual_actions refused, TK-996)."""
+
+    async def test_purge_drops_every_entry_and_persists(
+        self, buffer, mock_store, caplog
+    ):
+        """Every pending entry is dropped, the empty queue saved, the count logged."""
+        for n in range(3):
+            await buffer.async_enqueue(_payload(n))
+        mock_store.async_save.reset_mock()
+        caplog.set_level("INFO", logger=light_action_buffer_module.__name__)
+
+        assert await buffer.async_purge() == 3
+
+        assert buffer.get_pending_count() == 0
+        saved = mock_store.async_save.call_args[0][0]
+        assert saved["entries"] == []
+        infos = [r for r in caplog.records if r.levelname == "INFO"]
+        assert [r.getMessage() for r in infos] == [
+            "Dropped 3 pending light actions: manual adjustments are no longer "
+            "accepted"
+        ]
+
+    async def test_purge_of_an_empty_buffer_writes_nothing(self, buffer, mock_store):
+        """Nothing pending: nothing dropped, nothing saved."""
+        assert await buffer.async_purge() == 0
+        mock_store.async_save.assert_not_awaited()
+
+    async def test_purge_loads_the_store_first(self, buffer, mock_store):
+        """Entries persisted by an earlier run are dropped too."""
+        mock_store.async_load.return_value = {
+            "version": STORAGE_VERSION,
+            "entries": [
+                {"id": "a", "payload": _payload(1), "attempts": 0, "queued_at": "x"}
+            ],
+        }
+
+        assert await buffer.async_purge() == 1
+        assert buffer.get_pending_count() == 0
+
+    async def test_purge_never_raises(self, buffer, mock_store):
+        """A failing store never propagates out of the purge; memory is emptied."""
+        await buffer.async_enqueue(_payload(1))
+        mock_store.async_save.side_effect = OSError("disk full")
+
+        await buffer.async_purge()
+        assert buffer.get_pending_count() == 0
+
+    async def test_unsaved_purge_is_not_reported_as_done(self, buffer, mock_store):
+        """The store not written: nothing durably dropped, said as an error."""
+        await buffer.async_enqueue(_payload(1))
+        mock_store.async_save.side_effect = OSError("disk full")
+
+        with patch.object(light_action_buffer_module, "_LOGGER") as logger:
+            assert await buffer.async_purge() == 0
+
+        logger.error.assert_called()
+        logger.info.assert_not_called()
+
+
+class TestDropQueuedBefore:
+    """async_drop_queued_before drops what was queued before a withdrawal."""
+
+    CUTOFF = dt_util.parse_datetime("2026-12-24T12:00:00+00:00")
+
+    @staticmethod
+    def _stored(*queued_at: object) -> dict:
+        return {
+            "version": STORAGE_VERSION,
+            "entries": [
+                {"id": f"ctx-{n}", "payload": _payload(n), "queued_at": value}
+                for n, value in enumerate(queued_at)
+            ],
+        }
+
+    async def test_drops_entries_at_or_before_the_cutoff(self, buffer, mock_store):
+        mock_store.async_load.return_value = self._stored(
+            "2026-12-24T11:59:59+00:00",
+            "2026-12-24T12:00:00+00:00",
+            "2026-12-24T12:00:01+00:00",
+        )
+
+        assert await buffer.async_drop_queued_before(self.CUTOFF) == 2
+
+        assert buffer.get_pending_count() == 1
+        saved = mock_store.async_save.await_args.args[0]
+        assert [e["id"] for e in saved["entries"]] == ["ctx-2"]
+
+    async def test_unreadable_queue_time_is_dropped(self, buffer, mock_store):
+        mock_store.async_load.return_value = self._stored(
+            None, "not a date", "2026-12-24T13:00:00"
+        )
+
+        assert await buffer.async_drop_queued_before(self.CUTOFF) == 3
+        assert buffer.get_pending_count() == 0
+
+    async def test_no_cutoff_drops_nothing(self, buffer, mock_store):
+        mock_store.async_load.return_value = self._stored("2026-12-01T00:00:00+00:00")
+
+        assert await buffer.async_drop_queued_before(None) == 0
+        mock_store.async_load.assert_not_awaited()
+        mock_store.async_save.assert_not_awaited()
+
+    async def test_nothing_to_drop_writes_nothing(self, buffer, mock_store):
+        mock_store.async_load.return_value = self._stored("2026-12-25T00:00:00+00:00")
+
+        assert await buffer.async_drop_queued_before(self.CUTOFF) == 0
+        assert buffer.get_pending_count() == 1
+        mock_store.async_save.assert_not_awaited()
+
+    async def test_never_raises(self, buffer, mock_store):
+        mock_store.async_load.return_value = self._stored("2026-12-01T00:00:00+00:00")
+        mock_store.async_save.side_effect = OSError("disk full")
+
+        assert await buffer.async_drop_queued_before(self.CUTOFF) == 1
+        assert buffer.get_pending_count() == 0
+
+
+class TestEnqueueAccepted:
+    """async_enqueue(accepted=...) reads the consent under its lock (TK-996)."""
+
+    async def test_refused_payload_is_not_buffered(self, buffer, mock_store):
+        assert await buffer.async_enqueue(_payload(1), accepted=lambda: False) is False
+        assert buffer.get_pending_count() == 0
+        mock_store.async_save.assert_not_awaited()
+
+    async def test_accepted_payload_is_buffered(self, buffer):
+        assert await buffer.async_enqueue(_payload(1), accepted=lambda: True) is True
+        assert buffer.get_pending_count() == 1
+
+    async def test_consent_is_read_after_a_purge_holding_the_lock(self, buffer):
+        """A purge in progress is waited for, then the refusal is read."""
+        consent = {"manual_actions": True}
+        async with buffer._lock:
+            enqueue = asyncio.create_task(
+                buffer.async_enqueue(
+                    _payload(1), accepted=lambda: consent["manual_actions"]
+                )
+            )
+            await asyncio.sleep(0)
+            consent["manual_actions"] = False
+        assert await enqueue is False
+        assert buffer.get_pending_count() == 0

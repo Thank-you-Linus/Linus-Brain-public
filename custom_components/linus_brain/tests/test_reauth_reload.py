@@ -26,6 +26,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from ..config_flow import _build_options
 from ..const import (
+    CONF_CONSENT_CATEGORIES,
     CONF_CONTRACT_ACCEPTED,
     CONF_CONTRACT_ACCEPTED_AT,
     CONF_CONTRACT_VERSION,
@@ -243,6 +244,40 @@ class TestConsentReauthReload:
         assert cloud.requests("rpc/register_instance") == 1
         assert _count(caplog, "Unable to remove unknown service") == 0
         assert reauth_hass.services.has_service(DOMAIN, "sync_now")
+        await _unload_all(reauth_hass)
+
+    async def test_category_change_alone_does_not_reload(
+        self, reauth_hass, cloud, caplog
+    ):
+        """Unticking a data category in the options reloads nothing (TK-996)."""
+        caplog.set_level(logging.INFO)
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id=HA_UUID,
+            version=CONFIG_ENTRY_VERSION,
+            data={
+                CONF_CONTRACT_ACCEPTED: True,
+                CONF_CONTRACT_VERSION: CONTRACT_VERSION,
+                CONF_CONTRACT_ACCEPTED_AT: "2026-12-01T09:00:00+00:00",
+            },
+            options=_build_options({}),
+        )
+        entry.add_to_hass(reauth_hass)
+        assert await reauth_hass.config_entries.async_setup(entry.entry_id)
+        await reauth_hass.async_block_till_done()
+        caplog.clear()
+
+        result = await reauth_hass.config_entries.options.async_init(entry.entry_id)
+        result = await reauth_hass.config_entries.options.async_configure(
+            result["flow_id"], {**entry.options, "consent_manual_actions": False}
+        )
+        await reauth_hass.async_block_till_done()
+
+        assert entry.data[CONF_CONSENT_CATEGORIES]["manual_actions"] is False
+        assert entry.state is ConfigEntryState.LOADED
+        assert _setups(caplog) == 0
+        assert _count(caplog, "Reloading Linus Brain integration") == 0
+        assert _count(caplog, "applied without reload") == 1
         await _unload_all(reauth_hass)
 
 

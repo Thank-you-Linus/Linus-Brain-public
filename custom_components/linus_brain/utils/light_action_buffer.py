@@ -9,6 +9,9 @@ Key responsibilities:
 - Persist unacknowledged payloads through Home Assistant's Store helper
 - Keep a bounded FIFO queue (oldest entries evicted first)
 - Replay pending entries through a single, re-entrancy-safe method
+- Drop every pending entry when the home refuses manual_actions (TK-996),
+  and every entry queued at or before its last withdrawal: a purge that could
+  not be saved never lets those entries leave after a restart
 - Never raise from load/save/enqueue: the capture path must stay safe
 """
 
@@ -17,6 +20,7 @@ import logging
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -120,18 +124,35 @@ class LightActionBuffer:
         while len(self._queue) > LIGHT_ACTION_BUFFER_MAX_ENTRIES:
             self._queue.popleft()
 
-    async def async_enqueue(self, payload: dict[str, Any]) -> bool:
+    async def async_enqueue(
+        self,
+        payload: dict[str, Any],
+        accepted: Callable[[], bool] | None = None,
+    ) -> bool:
         """
         Buffer a payload that the cloud did not acknowledge.
 
+        `accepted` is read under the buffer's lock, the one async_purge holds
+        (TK-996): a refusal of manual_actions that lands while the send was in
+        flight either drops the payload here, or comes after it and its purge
+        removes it. A refused payload is never buffered after the purge.
+
         Args:
             payload: Light action payload as sent to the cloud
+            accepted: Tells whether the payload's category may still be sent;
+                None buffers it unconditionally
 
         Returns:
             True if the entry was persisted, False otherwise (never raises)
         """
         try:
             async with self._lock:
+                if accepted is not None and not accepted():
+                    _LOGGER.debug(
+                        "Light action not buffered: its category is no longer "
+                        "accepted"
+                    )
+                    return False
                 await self._async_load_locked()
                 self._queue.append(
                     {
@@ -148,6 +169,79 @@ class LightActionBuffer:
         except Exception as err:
             _LOGGER.error(f"Failed to buffer light action: {err}")
             return False
+
+    async def async_purge(self) -> int:
+        """
+        Drop every pending entry (the home refused manual_actions, TK-996).
+
+        Never raises: the capture, the replay and the setup call it.
+
+        Returns:
+            Number of entries dropped from storage; 0 when the store could not
+            be written (the entries stay in storage until a later save, and
+            the withdrawal mark keeps them from ever being sent)
+        """
+        try:
+            async with self._lock:
+                await self._async_load_locked()
+                dropped = len(self._queue)
+                if not dropped:
+                    return 0
+                self._queue.clear()
+                saved = await self.async_save()
+            if not saved:
+                _LOGGER.error(
+                    f"Dropped {dropped} pending light actions from memory only: "
+                    "storage could not be written; they will never be sent"
+                )
+                return 0
+            _LOGGER.info(
+                f"Dropped {dropped} pending light actions: manual adjustments "
+                "are no longer accepted"
+            )
+            return dropped
+        except Exception as err:
+            _LOGGER.error(f"Failed to drop pending light actions: {err}")
+            return 0
+
+    async def async_drop_queued_before(self, cutoff: datetime | None) -> int:
+        """
+        Drop every entry queued at or before `cutoff` (TK-996).
+
+        `cutoff` is the last withdrawal of manual_actions, persisted with the
+        config entry: an entry queued before it was refused, even when its
+        purge could not be saved and the category was accepted again since.
+        An entry without a readable queue time is dropped as well (fail
+        closed). Never raises.
+
+        Args:
+            cutoff: Aware datetime of the last withdrawal; None drops nothing
+
+        Returns:
+            Number of entries dropped
+        """
+        if cutoff is None:
+            return 0
+        try:
+            async with self._lock:
+                await self._async_load_locked()
+                kept = deque(
+                    entry for entry in self._queue if _queued_after(entry, cutoff)
+                )
+                dropped = len(self._queue) - len(kept)
+                if not dropped:
+                    return 0
+                self._queue = kept
+                saved = await self.async_save()
+            _LOGGER.info(
+                f"Dropped {dropped} light actions queued before manual "
+                "adjustments were withdrawn"
+                + ("" if saved else " (from memory only: storage not written)")
+            )
+            return dropped
+        except Exception as err:
+            _LOGGER.error(f"Failed to drop withdrawn light actions: {err}")
+            return 0
 
     async def async_replay_pending(
         self, send: Callable[[dict[str, Any]], Awaitable[bool]]
@@ -211,3 +305,12 @@ class LightActionBuffer:
             if item is entry:
                 del self._queue[index]
                 return
+
+
+def _queued_after(entry: dict[str, Any], cutoff: datetime) -> bool:
+    """Tell whether an entry was queued strictly after `cutoff`."""
+    value = entry.get("queued_at")
+    queued_at = dt_util.parse_datetime(value) if isinstance(value, str) else None
+    if queued_at is None or queued_at.tzinfo is None:
+        return False
+    return queued_at > cutoff

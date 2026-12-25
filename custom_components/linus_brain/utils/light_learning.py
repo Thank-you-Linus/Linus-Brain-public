@@ -8,6 +8,8 @@ Key responsibilities:
 - Collect environmental context (presence, illuminance, sun elevation)
 - Format and send light actions to Supabase
 - Support for turn_on, turn_off, brightness, color_temp, color actions
+- Send nothing, buffer nothing and drop the buffer while the home refuses the
+  manual_actions category (TK-996)
 - Group the values of one manual adjustment of a light already on (a slider
   dragged, TK-991) per light in a sliding window of
   LIGHT_ADJUSTMENT_WINDOW_SECONDS, re-armed by each new value, then capture it
@@ -30,7 +32,12 @@ from homeassistant.core import Context, HomeAssistant, State, callback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from ..const import IDENTITY_BLOCKING_STATES, LIGHT_ADJUSTMENT_WINDOW_SECONDS
+from ..const import (
+    CONSENT_MANUAL_ACTIONS,
+    IDENTITY_BLOCKING_STATES,
+    LIGHT_ADJUSTMENT_WINDOW_SECONDS,
+)
+from .consent import category_withdrawn_at
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -188,9 +195,24 @@ class LightLearning:
         """
         Replay buffered light actions through the cloud client.
 
+        A refused manual_actions category (TK-996) empties the buffer
+        instead: an action captured before the refusal never leaves after it.
+
         Returns:
             True only if no action remains pending after the replay
         """
+        if not self.coordinator.supabase_client.category_allowed(
+            CONSENT_MANUAL_ACTIONS
+        ):
+            await self.coordinator.light_action_buffer.async_purge()
+            return self.get_pending_count() == 0
+        # Queued at or before the last withdrawal: never sent (TK-996)
+        await self.coordinator.light_action_buffer.async_drop_queued_before(
+            category_withdrawn_at(
+                getattr(self.coordinator, "config_entry", None),
+                CONSENT_MANUAL_ACTIONS,
+            )
+        )
         await self.coordinator.light_action_buffer.async_replay_pending(
             self.coordinator.supabase_client.send_light_action
         )
@@ -324,6 +346,17 @@ class LightLearning:
                 _LOGGER.debug(f"Skipping automated action for {entity_id}")
                 return
 
+            # Refused category (TK-996): stop before the identity, so nothing
+            # is built, buffered, nor sent (last seen included)
+            if not self.coordinator.supabase_client.category_allowed(
+                CONSENT_MANUAL_ACTIONS
+            ):
+                _LOGGER.debug(
+                    f"Skipping light action of {entity_id}: category "
+                    f"{CONSENT_MANUAL_ACTIONS} not accepted"
+                )
+                return
+
             # Determine action type
             action_type = self._determine_action_type(new_state, old_state)
 
@@ -415,7 +448,13 @@ class LightLearning:
                     f"Light action send failed for {entity_id}, buffering: {err}"
                 )
             if not acked:
-                await self.coordinator.light_action_buffer.async_enqueue(payload)
+                # Consent re-read under the buffer's lock: a refusal that came
+                # during the send is never buffered after its purge (TK-996)
+                client = self.coordinator.supabase_client
+                await self.coordinator.light_action_buffer.async_enqueue(
+                    payload,
+                    accepted=lambda: client.category_allowed(CONSENT_MANUAL_ACTIONS),
+                )
 
             _LOGGER.info(
                 f"Captured light action: {entity_id} ({action_type}) "

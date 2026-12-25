@@ -10,6 +10,8 @@ Covers the installation journey:
 - The contract link follows the user's language: French page for French,
   English page for every other language
 - The options flow never touches the stored consent
+- One box per data category (TK-996) in consent, reauth_confirm and options,
+  unticked at install; only the contract box is required
 - The reauth flow asks for the consent again, without moving its first date
 - Import is not supported; an entry without consent loads, sends nothing
   and starts the consent reauth
@@ -31,6 +33,7 @@ from .. import async_setup_entry
 from .. import coordinator as coordinator_module
 from ..config_flow import LinusBrainConfigFlow, _build_options
 from ..const import (
+    CONF_CONSENT_CATEGORIES,
     CONF_CONTRACT_ACCEPTED,
     CONF_CONTRACT_ACCEPTED_AT,
     CONF_CONTRACT_VERSION,
@@ -45,6 +48,8 @@ from ..const import (
 
 FROZEN_NOW = "2026-09-30T10:00:00+00:00"
 EARLIER_CONSENT = "2026-09-01T08:00:00+00:00"
+# Every data category box left unticked (TK-996)
+NONE_ACCEPTED = {"manual_actions": False}
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -83,7 +88,10 @@ class TestOpening:
 
         assert result["type"] is FlowResultType.FORM
         assert result["step_id"] == "consent"
-        assert list(result["data_schema"].schema) == ["accept_contract"]
+        assert list(result["data_schema"].schema) == [
+            "accept_contract",
+            "consent_manual_actions",
+        ]
         assert aioclient_mock.call_count == 0
         assert hass.config_entries.async_entries(DOMAIN) == []
 
@@ -177,6 +185,7 @@ class TestConsentStep:
             CONF_CONTRACT_ACCEPTED: True,
             CONF_CONTRACT_VERSION: "1",
             CONF_CONTRACT_ACCEPTED_AT: FROZEN_NOW,
+            CONF_CONSENT_CATEGORIES: NONE_ACCEPTED,
         }
         assert result["options"] == _build_options({})
         assert result["options"][CONF_INACTIVE_TIMEOUT] == 60
@@ -221,6 +230,141 @@ class TestConsentStep:
 
         assert result["type"] is FlowResultType.FORM
         assert result["step_id"] == "consent"
+
+
+class TestConsentCategoryBoxes:
+    """One box per data category, in consent, reauth_confirm and options (TK-996)."""
+
+    CATEGORY_FIELDS = ["consent_manual_actions"]
+
+    @staticmethod
+    def _defaults(result) -> dict:
+        return {str(key): key.default() for key in result["data_schema"].schema}
+
+    async def test_install_boxes_are_unticked(self, hass, enable_custom_integrations):
+        result = await _start_user_step(hass)
+
+        defaults = self._defaults(result)
+        assert [defaults[field] for field in self.CATEGORY_FIELDS] == [False]
+
+    async def test_consent_required_only_depends_on_the_contract_box(
+        self, hass, enable_custom_integrations
+    ):
+        """Every category ticked without the contract: refused."""
+        result = await _start_user_step(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "accept_contract": False,
+                "consent_manual_actions": True,
+            },
+        )
+
+        assert result["errors"] == {"base": "consent_required"}
+        assert hass.config_entries.async_entries(DOMAIN) == []
+
+    async def test_every_category_refused_still_installs(
+        self, hass, enable_custom_integrations
+    ):
+        result = await _start_user_step(hass)
+        with patch(
+            "custom_components.linus_brain.async_setup_entry", return_value=True
+        ):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"],
+                {
+                    "accept_contract": True,
+                    "consent_manual_actions": False,
+                },
+            )
+            await hass.async_block_till_done()
+
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert result["data"][CONF_CONSENT_CATEGORIES] == NONE_ACCEPTED
+
+    async def test_ticked_boxes_are_stored(self, hass, enable_custom_integrations):
+        result = await _start_user_step(hass)
+        with patch(
+            "custom_components.linus_brain.async_setup_entry", return_value=True
+        ):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"],
+                {"accept_contract": True, "consent_manual_actions": True},
+            )
+            await hass.async_block_till_done()
+
+        assert result["data"][CONF_CONSENT_CATEGORIES] == {"manual_actions": True}
+        assert result["result"].minor_version == 2
+
+    async def test_reauth_boxes_follow_the_entry_and_are_merged(
+        self, hass, enable_custom_integrations
+    ):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id=await ha_instance_id.async_get(hass),
+            version=CONFIG_ENTRY_VERSION,
+            minor_version=2,
+            data={
+                CONF_CONTRACT_ACCEPTED: False,
+                CONF_CONTRACT_ACCEPTED_AT: EARLIER_CONSENT,
+                CONF_CONSENT_CATEGORIES: {"manual_actions": False, "energy": True},
+            },
+        )
+        entry.add_to_hass(hass)
+        result = await entry.start_reauth_flow(hass)
+
+        defaults = self._defaults(result)
+        assert defaults["consent_manual_actions"] is False
+
+        with patch.object(
+            hass.config_entries, "async_reload", AsyncMock(return_value=True)
+        ):
+            await hass.config_entries.flow.async_configure(
+                result["flow_id"],
+                {"accept_contract": True, "consent_manual_actions": True},
+            )
+            await hass.async_block_till_done()
+
+        assert entry.data[CONF_CONSENT_CATEGORIES] == {
+            "manual_actions": True,
+            "energy": True,
+        }
+        assert entry.data[CONF_CONTRACT_ACCEPTED_AT] == EARLIER_CONSENT
+
+    async def test_options_boxes_write_the_data_once(
+        self, hass, enable_custom_integrations
+    ):
+        """The options form shows the boxes; their answer lands in data only."""
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id=await ha_instance_id.async_get(hass),
+            version=CONFIG_ENTRY_VERSION,
+            minor_version=2,
+            data={
+                CONF_CONTRACT_ACCEPTED: True,
+                CONF_CONSENT_CATEGORIES: {"manual_actions": True},
+            },
+            options=_build_options({}),
+        )
+        entry.add_to_hass(hass)
+        listener = AsyncMock()
+        entry.add_update_listener(listener)
+
+        form = await hass.config_entries.options.async_init(entry.entry_id)
+        defaults = self._defaults(form)
+        assert defaults["consent_manual_actions"] is True
+
+        result = await hass.config_entries.options.async_configure(
+            form["flow_id"],
+            {"consent_manual_actions": False},
+        )
+        await hass.async_block_till_done()
+
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert entry.data[CONF_CONSENT_CATEGORIES] == {"manual_actions": False}
+        assert not {"consent_manual_actions"} & set(entry.options)
+        assert entry.options == _build_options({})
+        assert listener.await_count == 1
 
 
 class TestContractLinkByLanguage:
@@ -316,6 +460,7 @@ class TestReauth:
             CONF_CONTRACT_ACCEPTED: True,
             CONF_CONTRACT_VERSION: CONTRACT_VERSION,
             CONF_CONTRACT_ACCEPTED_AT: FROZEN_NOW,
+            CONF_CONSENT_CATEGORIES: NONE_ACCEPTED,
         }
         reload.assert_awaited_once_with(entry.entry_id)
 

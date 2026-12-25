@@ -495,6 +495,9 @@ class TestCaptureBuffering:
         """Coordinator exposing a mocked light action buffer."""
         mock_coordinator.light_action_buffer = MagicMock()
         mock_coordinator.light_action_buffer.async_enqueue = AsyncMock()
+        mock_coordinator.light_action_buffer.async_drop_queued_before = AsyncMock(
+            return_value=0
+        )
         area = Mock()
         area.name = "kitchen"
         mock_coordinator.area_manager.get_entity_area.return_value = "kitchen"

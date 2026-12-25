@@ -26,6 +26,13 @@ Return contract (applies to every public data method, no exception):
   (trust contract not accepted, identity refused), reads return None and
   writes return False, without any I/O.
 
+Consent per data category (TK-996): a write of a refusable category passes
+its category to _send (category=...), which asks category_allowed, read on
+every request. A refused category, or a category given without any
+category_allowed (fail closed), is skipped like a disabled cloud: the write
+returns False without any I/O. The identity, the sign of life, the reads and
+the /auth/v1 calls carry no category: they are needed by the cloud service.
+
 Callers rely on this distinction to decide whether to drop or keep their
 local cache: an empty answer is authoritative, an unavailable backend is
 not. A caller must therefore test `is None` BEFORE testing falsiness,
@@ -70,13 +77,21 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
-from ..const import SUPABASE_PUBLIC_KEY, SUPABASE_URL
+from ..const import (
+    CONSENT_MANUAL_ACTIONS,
+    SUPABASE_PUBLIC_KEY,
+    SUPABASE_URL,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 RULES_TABLE = "area_automation_rules"
 INSTANCES_TABLE = "ha_instances"
 LIGHT_ACTIONS_TABLE = "light_actions"
+
+# Data category of push_rules_for_instance (never called): outside the consent
+# registry (const.CONSENT_CATEGORIES_REFUSABLE), so always refused (TK-996)
+LOCAL_RULES_CATEGORY = "local_rules"
 
 # Status returned by the HTTP helpers when the backend could not be reached
 # (or no request could be sent). Never a 2xx, so every caller's status check
@@ -242,6 +257,7 @@ class SupabaseClient:
         on_session_change: (
             Callable[[dict[str, Any] | None], Awaitable[bool]] | None
         ) = None,
+        category_allowed: Callable[[str], bool] | None = None,
     ) -> None:
         """
         Initialize the Supabase client.
@@ -255,6 +271,8 @@ class SupabaseClient:
                 or the identity is refused: every helper then returns STATUS_UNAVAILABLE without any I/O
             on_session_change: Coroutine persisting the session (or its
                 removal, with None); returns True when persisted
+            category_allowed: Tells whether a data category may be sent, read
+                on every request (TK-996); None refuses every category
         """
         self.hass = hass
         self.supabase_url = supabase_url.rstrip("/")
@@ -271,6 +289,7 @@ class SupabaseClient:
         self._session: dict[str, Any] | None = None
         self._refresh_lock = asyncio.Lock()
         self._on_session_change = on_session_change
+        self._category_allowed = category_allowed
         # True from a new signup until the identity is attached to it by a
         # successful register / reclaim: tells the identity pass to try a
         # reclaim with the stored recovery secret first.
@@ -348,21 +367,44 @@ class SupabaseClient:
             and dt_util.utcnow() < self._circuit_open_until
         )
 
-    def _skip_reason(self, operation: str) -> str | None:
+    def category_allowed(self, category: str) -> bool:
+        """
+        Tell whether the home accepted to send a data category (TK-996).
+
+        Memory read, no I/O. Without any category_allowed callable, every
+        category is refused (fail closed).
+
+        Args:
+            category: Category key (const.CONSENT_CATEGORIES_REFUSABLE)
+
+        Returns:
+            True when the category may be sent
+        """
+        if self._category_allowed is None:
+            return False
+        return self._category_allowed(category) is True
+
+    def _skip_reason(self, operation: str, category: str | None = None) -> str | None:
         """
         Tell why a request must not be sent at all, logging it.
 
         Args:
             operation: Description of operation for logging
+            category: Data category of a refusable write, None for a request
+                needed by the cloud service
 
         Returns:
-            The reason ("cloud disabled", "circuit open"), or None to send
+            The reason ("cloud disabled", "category refused", "circuit
+            open"), or None to send
         """
         if not self.cloud_enabled:
             _LOGGER.debug(
                 f"Skipping {operation}: cloud disabled (no consent or refused identity)"
             )
             return "cloud disabled"
+        if category is not None and not self.category_allowed(category):
+            _LOGGER.debug(f"Skipping {operation}: category {category} not accepted")
+            return "category refused"
         if self._circuit_is_open():
             _LOGGER.warning(
                 f"Skipping {operation}: Supabase circuit open until "
@@ -619,6 +661,7 @@ class SupabaseClient:
         timeout: int = 10,
         operation: str = "request",
         log_errors: bool = True,
+        category: str | None = None,
     ) -> tuple[int, Any]:
         """
         Execute an authenticated data request (GET, POST or PATCH).
@@ -634,15 +677,17 @@ class SupabaseClient:
             timeout: Request timeout in seconds
             operation: Description of operation for logging
             log_errors: Log non-2xx responses
+            category: Data category of a refusable write (TK-996), None for a
+                request needed by the cloud service
 
         Returns:
             Tuple of (status_code, response_data); response_data is parsed
             JSON (or {} for a body-less success) on success, the error text
             otherwise; status_code is STATUS_UNAVAILABLE when the backend
-            could not be reached, the circuit is open, the cloud is disabled
-            or no session is held; never raises
+            could not be reached, the circuit is open, the cloud is disabled,
+            the category is not accepted or no session is held; never raises
         """
-        if self._skip_reason(operation) is not None:
+        if self._skip_reason(operation, category) is not None:
             return (STATUS_UNAVAILABLE, "request skipped")
 
         ok_statuses = {"get": (200,), "post": (200, 201, 204), "patch": (200, 204)}[
@@ -741,6 +786,7 @@ class SupabaseClient:
         timeout: int = 10,
         operation: str = "request",
         log_errors: bool = True,
+        category: str | None = None,
     ) -> tuple[int, Any]:
         """
         Execute an authenticated HTTP POST request (see _send).
@@ -756,6 +802,7 @@ class SupabaseClient:
             timeout=timeout,
             operation=operation,
             log_errors=log_errors,
+            category=category,
         )
 
     async def _http_patch(
@@ -765,6 +812,7 @@ class SupabaseClient:
         params: dict[str, Any] | None = None,
         timeout: int = 10,
         operation: str = "request",
+        category: str | None = None,
     ) -> tuple[int, Any]:
         """
         Execute an authenticated HTTP PATCH request (see _send).
@@ -779,6 +827,7 @@ class SupabaseClient:
             params=params,
             timeout=timeout,
             operation=operation,
+            category=category,
         )
 
     # ========================================================================
@@ -1055,7 +1104,12 @@ class SupabaseClient:
             f"Sending light action for {data.get('entity_id')} in {data.get('area_id', 'unknown')}"
         )
 
-        status, _ = await self._http_post(url, data, operation="send light action")
+        status, _ = await self._http_post(
+            url,
+            data,
+            operation="send light action",
+            category=CONSENT_MANUAL_ACTIONS,
+        )
 
         if status in (200, 201, 204):
             _LOGGER.debug(f"Successfully sent light action for {data.get('entity_id')}")
@@ -1237,8 +1291,14 @@ class SupabaseClient:
                     "p_rule_source": "local_default",
                 }
 
+                # Category outside the consent registry: always refused, so
+                # this unused route sends nothing (TK-996)
                 status, _ = await self._http_post(
-                    url, payload, timeout=15, operation="create rule version"
+                    url,
+                    payload,
+                    timeout=15,
+                    operation="create rule version",
+                    category=LOCAL_RULES_CATEGORY,
                 )
 
                 if status in (200, 201):

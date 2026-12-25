@@ -1,5 +1,6 @@
 """
-Tests of the config entry migration v1 -> v2 (TK-194).
+Tests of the config entry migration v1 -> v2 (TK-194), then 2.1 -> 2.2
+(TK-996: consent per data category).
 
 An entry created with a typed Supabase URL and key is migrated in place, with
 no network: the URL and the key are dropped, the unique_id becomes the Home
@@ -23,12 +24,14 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from ..const import (
+    CONF_CONSENT_CATEGORIES,
     CONF_CONTRACT_ACCEPTED,
     CONF_CONTRACT_ACCEPTED_AT,
     CONF_CONTRACT_VERSION,
     CONF_INACTIVE_TIMEOUT,
     CONF_SUPABASE_KEY,
     CONF_SUPABASE_URL,
+    CONFIG_ENTRY_MINOR_VERSION,
     CONFIG_ENTRY_VERSION,
     DOMAIN,
     LEGACY_CREDENTIAL_KEYS,
@@ -46,6 +49,8 @@ LEGACY_DATA = {
     CONF_CONTRACT_ACCEPTED_AT: ACCEPTED_AT,
 }
 OPTIONS = {CONF_INACTIVE_TIMEOUT: 90}
+# A consent given before TK-996 covers every category of that time
+BETA_ACCEPTED = {"manual_actions": True}
 SWITCH_UNIQUE_ID = f"{DOMAIN}_feature_automatic_lighting_salon"
 
 
@@ -127,10 +132,12 @@ class TestMigration:
         assert entry.entry_id == entry_id
         assert entry.unique_id == HA_UUID
         assert not set(LEGACY_CREDENTIAL_KEYS) & set(entry.data)
+        assert entry.minor_version == CONFIG_ENTRY_MINOR_VERSION == 2
         assert entry.data == {
             CONF_CONTRACT_ACCEPTED: True,
             CONF_CONTRACT_VERSION: "1",
             CONF_CONTRACT_ACCEPTED_AT: ACCEPTED_AT,
+            CONF_CONSENT_CATEGORIES: BETA_ACCEPTED,
         }
         assert learning_end(entry) == end_before
         assert entry.options == OPTIONS
@@ -153,7 +160,10 @@ class TestMigration:
 
         assert await _setup(migration_hass, entry, fake_cloud, "timeout") is True
 
-        assert entry.data == {CONF_CONTRACT_ACCEPTED: True}
+        assert entry.data == {
+            CONF_CONTRACT_ACCEPTED: True,
+            CONF_CONSENT_CATEGORIES: BETA_ACCEPTED,
+        }
         await _unload_all(migration_hass)
 
     @pytest.mark.parametrize(
@@ -179,6 +189,7 @@ class TestMigration:
             CONF_CONTRACT_ACCEPTED: False,
             CONF_CONTRACT_VERSION: "1",
             CONF_CONTRACT_ACCEPTED_AT: ACCEPTED_AT,
+            CONF_CONSENT_CATEGORIES: {},
         }
         assert fake_cloud.journal == []
         flows = migration_hass.config_entries.flow.async_progress()
@@ -206,10 +217,88 @@ class TestMigration:
         assert await _setup(migration_hass, entry, fake_cloud, "ok") is True
 
         assert entry.version == CONFIG_ENTRY_VERSION
-        assert entry.data == {}
+        assert entry.data == {CONF_CONSENT_CATEGORIES: {}}
         assert fake_cloud.journal == []
         flows = migration_hass.config_entries.flow.async_progress()
         assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
+        await _unload_all(migration_hass)
+
+
+class TestMinorMigration:
+    """2.1 -> 2.2: the consent per data category (TK-996)."""
+
+    def _v21_entry(self, hass: HomeAssistant, data: dict[str, Any]):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            version=CONFIG_ENTRY_VERSION,
+            minor_version=1,
+            unique_id=HA_UUID,
+            data=dict(data),
+            options=dict(OPTIONS),
+        )
+        entry.add_to_hass(hass)
+        return entry
+
+    async def test_consented_entry_accepts_every_beta_category(
+        self, migration_hass, fake_cloud
+    ):
+        data = {k: v for k, v in LEGACY_DATA.items() if k not in LEGACY_CREDENTIAL_KEYS}
+        entry = self._v21_entry(migration_hass, data)
+
+        assert await _setup(migration_hass, entry, fake_cloud, "ok") is True
+
+        assert (entry.version, entry.minor_version) == (2, 2)
+        assert entry.data == {**data, CONF_CONSENT_CATEGORIES: BETA_ACCEPTED}
+        assert entry.data[CONF_CONTRACT_ACCEPTED_AT] == ACCEPTED_AT
+        assert entry.data[CONF_CONTRACT_VERSION] == "1"
+        assert entry.options == OPTIONS
+        assert migration_hass.config_entries.flow.async_progress() == []
+        await _unload_all(migration_hass)
+
+    async def test_entry_without_consent_accepts_no_category(
+        self, migration_hass, fake_cloud
+    ):
+        entry = self._v21_entry(
+            migration_hass,
+            {CONF_CONTRACT_ACCEPTED: False, CONF_CONTRACT_ACCEPTED_AT: ACCEPTED_AT},
+        )
+
+        assert await _setup(migration_hass, entry, fake_cloud, "ok") is True
+
+        assert entry.minor_version == 2
+        assert entry.data[CONF_CONSENT_CATEGORIES] == {}
+        assert entry.data[CONF_CONTRACT_ACCEPTED_AT] == ACCEPTED_AT
+        await _unload_all(migration_hass)
+
+    async def test_categories_added_later_are_not_accepted_by_the_migration(
+        self, migration_hass, fake_cloud, monkeypatch
+    ):
+        """The beta list is frozen: a category of the live registry is not in it."""
+        const = _integration_module("const")
+        monkeypatch.setattr(
+            const,
+            "CONSENT_CATEGORIES_REFUSABLE",
+            (*const.CONSENT_CATEGORIES_REFUSABLE, "energy"),
+        )
+        data = {k: v for k, v in LEGACY_DATA.items() if k not in LEGACY_CREDENTIAL_KEYS}
+        entry = self._v21_entry(migration_hass, data)
+
+        assert await _setup(migration_hass, entry, fake_cloud, "ok") is True
+
+        assert entry.data[CONF_CONSENT_CATEGORIES] == BETA_ACCEPTED
+        await _unload_all(migration_hass)
+
+    async def test_v1_chain_reaches_2_2_without_reauth(
+        self, migration_hass, fake_cloud
+    ):
+        entry = _v1_entry(migration_hass)
+
+        assert await _setup(migration_hass, entry, fake_cloud, "ok") is True
+
+        assert (entry.version, entry.minor_version) == (2, 2)
+        assert entry.data[CONF_CONSENT_CATEGORIES] == BETA_ACCEPTED
+        assert entry.data[CONF_CONTRACT_ACCEPTED_AT] == ACCEPTED_AT
+        assert migration_hass.config_entries.flow.async_progress() == []
         await _unload_all(migration_hass)
 
 

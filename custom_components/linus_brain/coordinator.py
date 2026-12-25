@@ -28,6 +28,7 @@ from .utils.activity_tracker import ActivityTracker
 from .utils.app_storage import AppStorage
 from .utils.area_manager import AreaManager
 from .utils.condition_evaluator import ConditionEvaluator
+from .utils.consent import category_accepted
 from .utils.entity_resolver import EntityResolver
 from .utils.feature_flag_manager import FeatureFlagManager
 from .utils.instance_store import InstanceStore
@@ -136,10 +137,18 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
         self.area_manager = AreaManager(
             hass, config_entry=config_entry, app_storage=self.app_storage
         )
+        # Consent per data category (TK-996): read from the live entry.data on
+        # every request, so a change in the options applies without a reload;
+        # without an entry, every category is refused
         self.supabase_client = SupabaseClient(
             hass,
             cloud_enabled=cloud_enabled,
             on_session_change=self._instance_store.async_save_session,
+            category_allowed=(
+                (lambda category: category_accepted(config_entry, category))
+                if config_entry is not None
+                else None
+            ),
         )
 
         # Initialize feature flag manager

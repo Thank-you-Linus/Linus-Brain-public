@@ -10,6 +10,7 @@ This test suite ensures that all entities follow the translation requirements:
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -22,6 +23,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from .. import button, sensor, switch
 from ..const import (
+    CONSENT_CATEGORIES_REFUSABLE,
     CONTRACT_SITE,
     CONTRACT_URL_EN,
     CONTRACT_URL_FR,
@@ -594,6 +596,93 @@ class TestConsentTranslations:
         path = ("config", "step", "consent", "data", "accept_contract")
         for translations in (en_translations, fr_translations):
             assert "{contract_version}" in self._lookup(translations, path)
+
+
+class TestConsentCategoryTranslations:
+    """One label and one help per data category of the registry (TK-996)."""
+
+    STEPS = [
+        ("config", "step", "consent"),
+        ("config", "step", "reauth_confirm"),
+        ("options", "step", "init"),
+    ]
+    LABELS = {
+        "en": {
+            "manual_actions": "Manual adjustments and their context",
+        },
+        "fr": {
+            "manual_actions": "Réglages manuels et leur contexte",
+        },
+    }
+
+    def test_one_key_per_category_of_the_registry(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        for lang, translations in (("en", en_translations), ("fr", fr_translations)):
+            for step in self.STEPS:
+                node = TestConsentTranslations._lookup(translations, step)
+                for part in ("data", "data_description"):
+                    keys = {k for k in node[part] if k.startswith("consent_")}
+                    expected = {f"consent_{c}" for c in CONSENT_CATEGORIES_REFUSABLE}
+                    assert keys == expected, (lang, step, part)
+                    for key in expected:
+                        assert node[part][key].strip(), (lang, step, part, key)
+
+    def test_labels_are_the_decided_ones(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        for lang, translations in (("en", en_translations), ("fr", fr_translations)):
+            for step in self.STEPS:
+                data = TestConsentTranslations._lookup(translations, step)["data"]
+                for category, label in self.LABELS[lang].items():
+                    assert data[f"consent_{category}"] == label, (lang, step)
+
+    def test_same_placeholders_in_english_and_french(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        """Home Assistant drops a translation whose placeholders differ."""
+        placeholder = re.compile(r"{(\w+)}")
+
+        def walk(node: Any, path: tuple = ()):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    yield from walk(value, (*path, key))
+            else:
+                yield path, set(placeholder.findall(node))
+
+        french = dict(walk(fr_translations))
+        for path, names in walk(en_translations):
+            if path[:1] in (("config",), ("options",)):
+                assert french[path] == names, path
+
+    def test_help_says_the_lighting_keeps_working(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        for translations, words in (
+            (en_translations, "the lighting keeps working"),
+            (fr_translations, "l'éclairage continue"),
+        ):
+            for step in self.STEPS:
+                helps = TestConsentTranslations._lookup(translations, step)[
+                    "data_description"
+                ]
+                for category in CONSENT_CATEGORIES_REFUSABLE:
+                    assert words in helps[f"consent_{category}"]
+
+    def test_descriptions_separate_needed_and_optional_data(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        for translations, needed, optional in (
+            (en_translations, "Needed by the cloud service", "Your choice"),
+            (fr_translations, "Nécessaire au service cloud", "Au choix"),
+        ):
+            for step in self.STEPS[:2]:
+                description = TestConsentTranslations._lookup(translations, step)[
+                    "description"
+                ]
+                assert needed in description
+                assert optional in description
+                assert description.index(needed) < description.index(optional)
 
 
 class TestLearningPhaseTranslations:
