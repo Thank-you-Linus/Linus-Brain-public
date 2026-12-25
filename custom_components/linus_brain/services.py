@@ -522,7 +522,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         for entry_data in hass.data.get(DOMAIN, {}).values():
             coordinator = entry_data.get("coordinator")
-            app_storage = entry_data.get("app_storage")
+            app_storage = coordinator.app_storage if coordinator else None
 
             if not coordinator or not app_storage:
                 continue

@@ -37,11 +37,12 @@ def mock_app_storage():
 @pytest.fixture
 async def setup_service(hass: HomeAssistant, mock_coordinator, mock_app_storage):
     """Set up the reset_app_preferences service."""
-    # Create mock entry data
+    # The handler reads the storage from the coordinator, as async_setup_entry
+    # never stores an "app_storage" key in the entry data.
+    mock_coordinator.app_storage = mock_app_storage
     hass.data[DOMAIN] = {
         "test_entry": {
             "coordinator": mock_coordinator,
-            "app_storage": mock_app_storage,
         }
     }
 

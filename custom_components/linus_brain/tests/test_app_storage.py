@@ -201,9 +201,8 @@ class TestAppStorageCloudSync:
             len(app_storage._data["activities"]) == 4
         )  # movement, inactive, empty, occupied
         assert len(app_storage._data["apps"]) == 1
-        assert (
-            len(app_storage._data["assignments"]) == 0
-        )  # Assignments managed by switches
+        # No assignment in storage before the sync, none created by it
+        assert len(app_storage._data["assignments"]) == 0
         assert app_storage._data["is_fallback"] is True  # activites depuis const.py
 
         # Verify system activities exist (loaded from local)
@@ -213,10 +212,8 @@ class TestAppStorageCloudSync:
         assert "occupied" in app_storage._data["activities"]
 
     @pytest.mark.asyncio
-    async def test_async_sync_no_assignments_with_local_data(
-        self, app_storage, mock_supabase
-    ):
-        """Test cloud sync - activities always local, assignments always empty."""
+    async def test_async_sync_keeps_local_assignments(self, app_storage, mock_supabase):
+        """Test cloud sync - the local assignments are kept (TK-930)."""
         app_storage._data["activities"] = {"movement": {}}
         app_storage._data["apps"] = {"autolight": {}}
         app_storage._data["assignments"] = {"kitchen": {"app_id": "autolight"}}
@@ -229,9 +226,8 @@ class TestAppStorageCloudSync:
         )
 
         assert result is True
-        assert (
-            app_storage._data["assignments"] == {}
-        )  # Always empty (managed by switches)
+        # Assignments are local only: a sync never drops them (TK-930)
+        assert app_storage._data["assignments"] == {"kitchen": {"app_id": "autolight"}}
         assert app_storage.is_fallback_data() is True  # app depuis const.py
         # PRIORITE 2 : le cache existant est preserve quand le cloud est vide.
         # const.py ne peuple que si cache ET cloud sont vides — ce n'est pas le
@@ -284,9 +280,10 @@ class TestAppStorageCloudSync:
 
     @pytest.mark.asyncio
     async def test_async_sync_exception_loads_fallback(
-        self, app_storage, mock_supabase
+        self, app_storage, mock_supabase, temp_storage_dir
     ):
-        """Test that exceptions load fallback when storage is empty."""
+        """Test that exceptions load fallback and keep the local assignments."""
+        app_storage._data["assignments"] = {"kitchen": {"app_id": "autolight"}}
         mock_supabase.fetch_app_with_actions.side_effect = Exception("Network error")
 
         result = await app_storage.async_sync_from_cloud(
@@ -295,6 +292,165 @@ class TestAppStorageCloudSync:
 
         assert result is False
         assert app_storage.is_fallback_data() is True
+        assert app_storage._data["assignments"] == {"kitchen": {"app_id": "autolight"}}
+        on_disk = json.loads((temp_storage_dir / STORAGE_KEY).read_text())
+        assert on_disk["assignments"] == {"kitchen": {"app_id": "autolight"}}
+
+    async def test_async_sync_activities_exception_keeps_assignments(
+        self, app_storage, mock_supabase, temp_storage_dir
+    ):
+        """Only fetch_activity_types raises: the local assignments are kept."""
+        app_storage._data["assignments"] = {"kitchen": {"app_id": "autolight"}}
+        mock_supabase.fetch_activity_types.side_effect = Exception("Network error")
+
+        result = await app_storage.async_sync_from_cloud(
+            mock_supabase, "test-instance", ["kitchen"]
+        )
+
+        assert result is False
+        assert app_storage._data["assignments"] == {"kitchen": {"app_id": "autolight"}}
+        on_disk = json.loads((temp_storage_dir / STORAGE_KEY).read_text())
+        assert on_disk["assignments"] == {"kitchen": {"app_id": "autolight"}}
+
+    async def test_async_sync_keeps_the_same_assignments_object(
+        self, app_storage, mock_supabase
+    ):
+        """The rule engine's reference stays the storage's dict after a sync."""
+        app_storage._data["assignments"] = {"kitchen": {"app_id": "autolight"}}
+        before = app_storage.get_assignments()
+
+        await app_storage.async_sync_from_cloud(
+            mock_supabase, "test-instance", ["kitchen"]
+        )
+
+        assert app_storage.get_assignments() is before
+        app_storage.set_assignment("bedroom", {"app_id": "autolight"})
+        assert "bedroom" in before
+
+    def test_get_assignments_returns_the_stored_dict(self, app_storage):
+        """get_assignments hands out the stored dict, created if missing."""
+        del app_storage._data["assignments"]
+
+        assignments = app_storage.get_assignments()
+        assignments["kitchen"] = {"app_id": "autolight"}
+
+        assert app_storage.get_assignment("kitchen") == {"app_id": "autolight"}
+
+    @pytest.mark.parametrize("marker", [True, False])
+    async def test_async_sync_keeps_the_initialized_marker(
+        self, app_storage, mock_supabase, temp_storage_dir, marker
+    ):
+        """The assignments_initialized marker survives a sync, on disk too."""
+        app_storage._data["assignments_initialized"] = marker
+
+        await app_storage.async_sync_from_cloud(
+            mock_supabase, "test-instance", ["kitchen"]
+        )
+
+        assert app_storage.is_assignments_initialized() is marker
+        on_disk = json.loads((temp_storage_dir / STORAGE_KEY).read_text())
+        assert on_disk["assignments_initialized"] is marker
+
+
+class TestAppStorageLoadState:
+    """async_load records the state of the file before any sync (TK-930)."""
+
+    def _write(self, temp_storage_dir, content) -> None:
+        text = content if isinstance(content, str) else json.dumps(content)
+        (temp_storage_dir / STORAGE_KEY).write_text(text)
+
+    def _cache(self, **extra):
+        return {
+            "version": STORAGE_VERSION,
+            "activities": {"movement": {}},
+            "apps": {"automatic_lighting": {}},
+            "assignments": {},
+            "synced_at": None,
+            "is_fallback": False,
+            **extra,
+        }
+
+    def test_missing_before_any_load(self, app_storage):
+        """A fresh instance has no file read yet."""
+        assert app_storage.load_state == "missing"
+        assert app_storage.is_assignments_initialized() is False
+
+    async def test_missing_without_file(self, app_storage):
+        """No storage file: missing."""
+        await app_storage.async_load()
+        assert app_storage.load_state == "missing"
+
+    async def test_loaded(self, app_storage, temp_storage_dir):
+        """A valid file: loaded, marker read as written."""
+        self._write(temp_storage_dir, self._cache(assignments_initialized=True))
+
+        await app_storage.async_load()
+
+        assert app_storage.load_state == "loaded"
+        assert app_storage.is_assignments_initialized() is True
+
+    async def test_loaded_empty_without_marker(self, app_storage, temp_storage_dir):
+        """A valid file without assignment nor marker: not initialized."""
+        self._write(temp_storage_dir, self._cache())
+
+        await app_storage.async_load()
+
+        assert app_storage.load_state == "loaded"
+        assert app_storage.is_assignments_initialized() is False
+
+    async def test_marker_migrated_when_assignments_exist(
+        self, app_storage, temp_storage_dir
+    ):
+        """A file written before the marker, with assignments: marker set."""
+        self._write(
+            temp_storage_dir,
+            self._cache(assignments={"kitchen": {"app_id": "automatic_lighting"}}),
+        )
+
+        await app_storage.async_load()
+
+        assert app_storage.load_state == "loaded"
+        assert app_storage.is_assignments_initialized() is True
+
+    async def test_unreadable_corrupt_json(self, app_storage, temp_storage_dir):
+        """Corrupt JSON: unreadable."""
+        self._write(temp_storage_dir, "{not json")
+
+        await app_storage.async_load()
+
+        assert app_storage.load_state == "unreadable"
+        assert app_storage.get_assignments() == {}
+
+    async def test_unreadable_not_a_dict(self, app_storage, temp_storage_dir):
+        """A JSON document that is not an object: unreadable."""
+        self._write(temp_storage_dir, "[1, 2]")
+
+        await app_storage.async_load()
+
+        assert app_storage.load_state == "unreadable"
+        assert app_storage.get_assignments() == {}
+
+    async def test_unreadable_version_mismatch(self, app_storage, temp_storage_dir):
+        """Another storage version: unreadable."""
+        self._write(temp_storage_dir, self._cache(version=STORAGE_VERSION + 1))
+
+        await app_storage.async_load()
+
+        assert app_storage.load_state == "unreadable"
+
+    async def test_unreadable_assignments_not_a_dict(
+        self, app_storage, temp_storage_dir
+    ):
+        """Assignments that are not a dict: unreadable, normalised to {}."""
+        self._write(
+            temp_storage_dir,
+            self._cache(assignments=["kitchen"], assignments_initialized=True),
+        )
+
+        await app_storage.async_load()
+
+        assert app_storage.load_state == "unreadable"
+        assert app_storage._data["assignments"] == {}
 
 
 class TestAppStorageDataAccess:
@@ -436,11 +592,11 @@ class TestAppStorageInitialize:
             mock_supabase, "test-instance", ["kitchen"]
         )
 
-        # Cloud sync clears assignments but system activities are injected
+        # Cloud sync keeps the local assignments (TK-930)
         assert (
             data["is_fallback"] is True
         )  # activites systeme injectees depuis const.py
-        assert data["assignments"] == {}
+        assert data["assignments"] == {"kitchen": {"app_id": "autolight"}}
         # System activities (movement, inactive, occupied, empty) always present
         # Le cache .storage ecrit par ce test ne porte qu'une activite ; le cloud
         # ayant repondu a vide, la PRIORITE 2 le preserve tel quel au lieu de le

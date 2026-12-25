@@ -9,6 +9,7 @@ Tests the new architecture:
 - Cooldown and debounce behavior
 """
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -157,6 +158,70 @@ class TestRuleEngineInitialization:
         await rule_engine.async_initialize()
 
         mock_activity_tracker.async_initialize.assert_called_once()
+
+
+class TestRuleEngineDefaultAssignmentRouting:
+    """async_initialize creates defaults according to the storage state (TK-930)."""
+
+    @pytest.mark.parametrize(
+        ("load_state", "initialized", "creates", "log_level", "message"),
+        [
+            ("loaded", True, False, None, None),
+            (
+                "loaded",
+                False,
+                True,
+                logging.INFO,
+                "No assignment storage found (first installation)",
+            ),
+            (
+                "missing",
+                False,
+                True,
+                logging.INFO,
+                "No assignment storage found (first installation)",
+            ),
+            (
+                "unreadable",
+                False,
+                True,
+                logging.ERROR,
+                "Assignment storage unreadable, recreating default assignments",
+            ),
+        ],
+    )
+    async def test_routing_by_load_state(
+        self,
+        rule_engine,
+        mock_app_storage,
+        caplog,
+        load_state,
+        initialized,
+        creates,
+        log_level,
+        message,
+    ):
+        """Empty assignments: defaults only when they were never created."""
+        caplog.set_level(logging.INFO)
+        mock_app_storage.load_state = load_state
+        mock_app_storage.is_assignments_initialized = MagicMock(
+            return_value=initialized
+        )
+        mock_app_storage.get_assignments.return_value = {}
+        rule_engine._ensure_default_assignments = AsyncMock()
+
+        await rule_engine.async_initialize()
+
+        assert rule_engine._ensure_default_assignments.await_count == int(creates)
+        defaults_logs = [
+            r for r in caplog.records if "default assignments" in r.getMessage()
+        ]
+        if message is None:
+            assert defaults_logs == []
+        else:
+            assert len(defaults_logs) == 1
+            assert defaults_logs[0].levelno == log_level
+            assert message in defaults_logs[0].getMessage()
 
 
 class TestRuleEngineAssignmentManagement:

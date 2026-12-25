@@ -155,7 +155,11 @@ class RuleEngine:
         Initialize the rule engine.
 
         Loads apps/assignments from AppStorage and registers listeners.
-        If no assignments exist, creates default automatic_lighting assignments for all areas.
+        Creates default automatic_lighting assignments for all areas only while
+        they were never created (no file, or a file without the
+        assignments_initialized marker), or when the file was unreadable. A
+        loaded file whose defaults were created keeps its assignments as they
+        are, even when none is left (TK-930).
         """
         _LOGGER.info("Initializing rule engine")
 
@@ -165,9 +169,21 @@ class RuleEngine:
 
         self._assignments = self.app_storage.get_assignments()
 
-        if not self._assignments:
+        # Compared to "loaded" so that a storage double without a load state
+        # keeps the former behaviour (defaults created when empty)
+        load_state = self.app_storage.load_state
+        initialized = (
+            load_state == "loaded" and self.app_storage.is_assignments_initialized()
+        )
+        if load_state == "unreadable":
+            _LOGGER.error(
+                "Assignment storage unreadable, recreating default assignments"
+            )
+            await self._ensure_default_assignments()
+        elif not initialized and not self._assignments:
             _LOGGER.info(
-                "No assignments found in storage, creating default assignments"
+                "No assignment storage found (first installation), "
+                "creating default assignments"
             )
             await self._ensure_default_assignments()
 
@@ -287,6 +303,8 @@ class RuleEngine:
                 self._assignments[area.id] = assignment_data
                 created_count += 1
 
+            # Saved with the defaults: they are not created again at next load
+            self.app_storage.mark_assignments_initialized()
             await self.app_storage.async_save()
             _LOGGER.info(
                 f"Created {created_count} default automatic_lighting assignments"

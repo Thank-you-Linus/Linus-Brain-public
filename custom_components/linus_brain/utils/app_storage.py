@@ -24,22 +24,34 @@ SYNC SCENARIOS:
 
 KEY PRINCIPLE: const.py is ONLY for populating .storage, never for direct use
 
+ASSIGNMENTS (TK-930):
+- Assignments (area → app) are LOCAL only: written in Home Assistant (default
+  creation, reset of an area's preferences, deletion), never read from nor sent
+  to the cloud. The local file is their single source of truth.
+- A cloud sync keeps them as they are (the same dict object), whatever the
+  cloud answers: data, empty, unreachable or failing inside one fetch.
+- `load_state` records the state of the file when it was read, BEFORE any sync
+  (the first sync creates the file): "missing", "loaded" or "unreadable".
+- `assignments_initialized` (persisted next to `assignments`) says the default
+  assignments were created once, as distinct from "no assignment left".
+
 AUTO-CREATION BEHAVIOR:
 - app_storage does NOT auto-create apps/activities
 - rule_engine handles auto-creation when needed:
-  * If no assignments exist → Creates default "automatic_lighting" assignments
+  * Defaults never created (no file, or a file without the marker), or an
+    unreadable file → Creates default "automatic_lighting" assignments
+  * Defaults already created → Creates nothing, even with no assignment left
   * If assignments exist but app missing → Loads fallback app + activities
   * This ensures automation works even when cloud returns empty data
-  * Auto-created assignments are synced back to cloud (cloud-first)
 
-TYPICAL FLOW (Empty Cloud):
-1. app_storage.async_initialize() → Cloud empty → Storage has 0 apps, 0 assignments
-2. rule_engine.async_initialize() → No assignments found
-3. rule_engine._ensure_default_assignments() → Detects user has areas with entities
+TYPICAL FLOW (First installation, empty cloud):
+1. app_storage.async_initialize() → No file (load_state "missing") → Cloud empty
+   → Storage has fallback app and activities, 0 assignments
+2. rule_engine.async_initialize() → Defaults never created
+3. rule_engine._ensure_default_assignments() → Detects user has areas
 4. → Loads fallback app (automatic_lighting) + activities (movement, inactive, empty)
-5. → Creates assignments for all areas
-6. → Syncs assignments back to cloud
-7. → Enables areas → Automation works!
+5. → Creates assignments for all areas, sets assignments_initialized, saves locally
+6. → Enables areas → Automation works!
 """
 
 import asyncio
@@ -114,6 +126,10 @@ class AppStorage:
             "is_fallback": False,
         }
 
+        # State of the storage file when async_load read it, before any sync:
+        # "missing" (no file), "loaded" (valid file) or "unreadable"
+        self.load_state = "missing"
+
     def is_empty(self) -> bool:
         """
         Check if storage is empty (no activities, apps, or assignments).
@@ -142,6 +158,7 @@ class AppStorage:
         try:
             if not self.storage_file.exists():
                 _LOGGER.debug("No local storage file found")
+                self.load_state = "missing"
                 return self._data
 
             loaded_data = await self.hass.async_add_executor_job(self._load_file)
@@ -150,9 +167,22 @@ class AppStorage:
                 _LOGGER.warning(
                     f"Storage version mismatch: {loaded_data.get('version')} != {STORAGE_VERSION}"
                 )
+                self.load_state = "unreadable"
                 return self._data
 
             self._data = loaded_data
+            self.load_state = "loaded"
+
+            assignments = self._data.get("assignments", {})
+            if not isinstance(assignments, dict):
+                # Normalised at once: the sync keeps this dict as it is
+                self._data["assignments"] = {}
+                self.load_state = "unreadable"
+            elif assignments and "assignments_initialized" not in self._data:
+                # Cache written before the marker existed: its assignments
+                # prove the defaults were created once (migration)
+                self._data["assignments_initialized"] = True
+
             self._add_occupied_to_cached_autolight()
 
             _LOGGER.info(
@@ -165,6 +195,7 @@ class AppStorage:
 
         except Exception as err:
             _LOGGER.error(f"Failed to load from cache: {err}")
+            self.load_state = "unreadable"
             return self._data
 
     def _add_occupied_to_cached_autolight(self) -> None:
@@ -397,7 +428,8 @@ class AppStorage:
         NEW CLOUD-FIRST STRATEGY:
         - Activities are synced FROM cloud (with const.py fallback if cloud empty)
         - Apps are synced FROM cloud (with const.py fallback if cloud empty)
-        - Assignments are LOCAL (managed by HA switches)
+        - Assignments are LOCAL (written in Home Assistant): kept as they are,
+          the same dict object, with their assignments_initialized marker
 
         RATIONALE:
         - Activities can be customized in Supabase (detection conditions, timeouts)
@@ -543,8 +575,9 @@ class AppStorage:
                     return await self._preserve_or_fallback("Cloud unavailable")
 
                 # NOTE: We do NOT fetch assignments from cloud anymore
-                # Assignments are managed by local Home Assistant switches
-                # See: /docs/APP_ASSIGNMENT_ARCHITECTURE.md
+                # Assignments are local only (written in Home Assistant): keep
+                # the same dict object, which the rule engine also holds, and
+                # the marker saying the defaults were created (TK-930)
 
                 sync_time = dt_util.utcnow().isoformat()
 
@@ -552,7 +585,10 @@ class AppStorage:
                     "version": STORAGE_VERSION,
                     "activities": activities,
                     "apps": apps,
-                    "assignments": {},  # Empty - managed by switches
+                    "assignments": self._data.setdefault("assignments", {}),
+                    "assignments_initialized": self._data.get(
+                        "assignments_initialized", False
+                    ),
                     "synced_at": sync_time,
                     "is_fallback": activities_source.startswith("const")
                     or apps_source.startswith("const"),
@@ -630,8 +666,8 @@ class AppStorage:
         return app
 
     def get_assignments(self) -> dict[str, Any]:
-        """Get all area assignments."""
-        return self._data.get("assignments", {})
+        """Get all area assignments: the stored dict itself, shared by reference."""
+        return self._data.setdefault("assignments", {})
 
     def get_assignment(self, area_id: str) -> dict[str, Any] | None:
         """Get assignment for specific area."""
@@ -678,6 +714,14 @@ class AppStorage:
 
         self._data["assignments"][area_id] = assignment_data
         _LOGGER.debug(f"Updated assignment for area: {area_id}")
+
+    def is_assignments_initialized(self) -> bool:
+        """Tell whether the default assignments were created once."""
+        return bool(self._data.get("assignments_initialized", False))
+
+    def mark_assignments_initialized(self) -> None:
+        """Record that the default assignments were created (saved with the data)."""
+        self._data["assignments_initialized"] = True
 
     def remove_assignment(self, area_id: str) -> bool:
         """
