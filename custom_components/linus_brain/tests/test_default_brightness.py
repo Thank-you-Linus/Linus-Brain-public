@@ -33,7 +33,7 @@ from pytest_homeassistant_custom_component.common import (
     mock_restore_cache_with_extra_data,
 )
 
-from ..const import DEFAULT_AUTOLIGHT_APP, DOMAIN
+from ..const import CONF_CONTRACT_ACCEPTED, DEFAULT_AUTOLIGHT_APP, DOMAIN
 from ..utils.action_executor import ActionExecutor
 from ..utils.area_manager import AreaManager, valid_turn_on_brightness
 from ..utils.rule_engine import RuleEngine
@@ -94,6 +94,44 @@ class TestTheValue:
 
     def test_an_area_never_set_turns_on_at_100(self):
         assert AreaManager(MagicMock()).get_turn_on_brightness("bureau") == 100
+
+
+class TestThePriority:
+    """TK-994: the household's value, else the learned one, else 100 %."""
+
+    def test_household_then_learned_then_default(self):
+        manager = AreaManager(MagicMock())
+        assert manager.get_turn_on_brightness_with_source(AREA) == (100, "default")
+        assert manager.set_learned_turn_on_brightness(AREA, 40) == 40
+        assert manager.get_turn_on_brightness_with_source(AREA) == (40, "learned")
+        assert manager.get_turn_on_brightness(AREA) == 40
+        assert manager.set_turn_on_brightness(AREA, 70) == 70
+        assert manager.get_turn_on_brightness_with_source(AREA) == (70, "user")
+        manager.set_learned_turn_on_brightness(AREA, 20)
+        assert manager.get_turn_on_brightness_with_source(AREA) == (70, "user")
+        assert manager.get_learned_turn_on_brightness(AREA) == 20
+
+    def test_clearing_the_household_value_hands_back_to_learning(self):
+        manager = AreaManager(MagicMock())
+        manager.set_turn_on_brightness(AREA, 100)
+        manager.set_learned_turn_on_brightness(AREA, 40)
+        assert manager.clear_turn_on_brightness(AREA) == 40
+        assert manager.get_turn_on_brightness_with_source(AREA) == (40, "learned")
+        manager.set_learned_turn_on_brightness(AREA, None)
+        assert manager.get_turn_on_brightness_with_source(AREA) == (100, "default")
+
+    @pytest.mark.parametrize("value", [None, 0, 101, "abc", True])
+    def test_unusable_learned_value_is_forgotten(self, value):
+        manager = AreaManager(MagicMock())
+        manager.set_learned_turn_on_brightness(AREA, 40)
+        assert manager.set_learned_turn_on_brightness(AREA, value) is None
+        assert manager.get_learned_turn_on_brightness(AREA) is None
+        assert manager.learned_turn_on_brightness_areas() == set()
+
+    def test_an_unusable_household_value_falls_back_to_the_learned_one(self):
+        manager = AreaManager(MagicMock())
+        manager.set_learned_turn_on_brightness(AREA, 40)
+        assert manager.set_turn_on_brightness(AREA, 150) == 40
 
 
 class TestTheExecutor:
@@ -508,3 +546,154 @@ class TestTheEntity:
         await _motion(hass, engine, "on")
         assert [c.data["brightness_pct"] for c in turn_on] == [50]
         assert float(hass.states.get(NUMBER_ID).state) == 50
+
+
+def _restore(hass: HomeAssistant, native: Any, **extra: Any) -> None:
+    """Seed the restore cache of the setting: TK-958 data, plus TK-994 keys."""
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(NUMBER_ID, str(native)),
+                {
+                    "native_value": native,
+                    "native_min_value": 1,
+                    "native_max_value": 100,
+                    "native_step": 1,
+                    "native_unit_of_measurement": "%",
+                    **extra,
+                },
+            )
+        ],
+    )
+
+
+def _setting(hass: HomeAssistant) -> tuple[float, str, int | None]:
+    state = hass.states.get(NUMBER_ID)
+    return (
+        float(state.state),
+        state.attributes["turn_on_brightness_source"],
+        state.attributes["learned_turn_on_brightness"],
+    )
+
+
+LEARNED_40 = [{"area_id": dm.AREA_ID, "brightness_pct": 40, "samples": 5}]
+
+
+class TestLearnedValueOnTheEntity:
+    """TK-994: the entity shows the applied value and its source."""
+
+    async def test_new_format_restores_the_learned_value_offline(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud
+    ):
+        hass = degraded_hass
+        _restore(hass, 55, user_value=None, learned_value=55)
+        assert await setup_entry("http_503") is True
+        assert _setting(hass) == (55, "learned", 55)
+
+    async def test_new_format_restores_both_values(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud
+    ):
+        hass = degraded_hass
+        _restore(hass, 30, user_value=30, learned_value=55)
+        assert await setup_entry("http_503") is True
+        assert _setting(hass) == (30, "user", 55)
+
+    async def test_a_fresher_cloud_answer_wins_over_the_restored_value(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud
+    ):
+        hass = degraded_hass
+        _restore(hass, 55, user_value=None, learned_value=55)
+        assert await setup_entry("ok") is True  # the cloud answers []
+        assert _setting(hass) == (100, "default", None)
+
+    async def test_restored_learned_value_needs_the_consent(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud
+    ):
+        hass = degraded_hass
+        hass.config_entries.async_update_entry(
+            config_entry, data={CONF_CONTRACT_ACCEPTED: False}
+        )
+        _restore(hass, 55, user_value=None, learned_value=55)
+        assert await setup_entry("ok") is True
+        assert _setting(hass) == (100, "default", None)
+
+    @pytest.mark.parametrize("old", [100, 40])
+    async def test_old_format_value_stays_the_household_s(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud, old
+    ):
+        """Stored before TK-994: 100 included, the household keeps the hand."""
+        hass = degraded_hass
+        _restore(hass, old)
+        fake_cloud.learned_rows = LEARNED_40
+        assert await setup_entry("ok") is True
+        assert _setting(hass) == (old, "user", 40)
+        engine = dm._entry_data(hass, config_entry)["rule_engine"]
+        turn_on, _ = await _light_services(hass)
+        await _motion(hass, engine, "on")
+        assert [c.data["brightness_pct"] for c in turn_on] == [old]
+
+    async def test_the_service_hands_back_to_the_learned_value(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud
+    ):
+        hass = degraded_hass
+        _restore(hass, 100)
+        fake_cloud.learned_rows = LEARNED_40
+        assert await setup_entry("ok") is True
+        assert _setting(hass) == (100, "user", 40)
+        await hass.services.async_call(
+            DOMAIN,
+            "use_learned_turn_on_brightness",
+            {"entity_id": NUMBER_ID},
+            blocking=True,
+        )
+        assert _setting(hass) == (40, "learned", 40)
+        engine = dm._entry_data(hass, config_entry)["rule_engine"]
+        turn_on, _ = await _light_services(hass)
+        await _motion(hass, engine, "on")
+        assert [c.data["brightness_pct"] for c in turn_on] == [40]
+
+    async def test_the_service_without_learned_value_is_100(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud
+    ):
+        hass = degraded_hass
+        assert await setup_entry("ok") is True
+        await hass.services.async_call(
+            "number", "set_value", {"entity_id": NUMBER_ID, "value": 50}, blocking=True
+        )
+        assert _setting(hass) == (50, "user", None)
+        await hass.services.async_call(
+            DOMAIN,
+            "use_learned_turn_on_brightness",
+            {"entity_id": NUMBER_ID},
+            blocking=True,
+        )
+        assert _setting(hass) == (100, "default", None)
+
+    @pytest.mark.parametrize(
+        "stored", [None, 150, "abc"], ids=["absent", "above", "unreadable"]
+    )
+    async def test_never_touched_area_learns_by_itself(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud, stored
+    ):
+        hass = degraded_hass
+        if stored is not None:
+            _restore(hass, stored)
+        fake_cloud.learned_rows = LEARNED_40
+        assert await setup_entry("ok") is True
+        assert _setting(hass) == (40, "learned", 40)
+
+    async def test_both_values_are_kept_for_the_restart(
+        self, degraded_hass, config_entry, setup_entry, fake_cloud
+    ):
+        hass = degraded_hass
+        fake_cloud.learned_rows = LEARNED_40
+        assert await setup_entry("ok") is True
+        await hass.services.async_call(
+            "number", "set_value", {"entity_id": NUMBER_ID, "value": 70}, blocking=True
+        )
+        entity = hass.data["entity_components"]["number"].get_entity(NUMBER_ID)
+        stored = entity.extra_restore_state_data.as_dict()
+        assert stored["native_value"] == 70
+        assert stored["user_value"] == 70
+        assert stored["learned_value"] == 40

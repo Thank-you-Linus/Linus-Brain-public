@@ -130,6 +130,24 @@ class FakeLightLearning:
         return self.result
 
 
+class FakeLearnedBrightness:
+    """Learned turn-on brightness double (TK-994): records its reads.
+
+    ``result`` is what async_refresh returns (False: nothing read, the cloud
+    gave None); the recovery step succeeds either way.
+    """
+
+    def __init__(self, calls: list, result: bool = True) -> None:
+        self._calls = calls
+        self.result = result
+        self.refresh_calls = 0
+
+    async def async_refresh(self) -> bool:
+        self._calls.append("learned_brightness")
+        self.refresh_calls += 1
+        return self.result
+
+
 def build_manager(
     available: bool = True,
     apps_result: bool = True,
@@ -145,7 +163,8 @@ def build_manager(
     coordinator.app_storage.result = apps_result
     insights = FakeInsightsManager(calls, result=insights_result)
     light_learning = FakeLightLearning(calls, pending=pending, result=replay_result)
-    manager = CloudRecoveryManager(hass, coordinator, insights, light_learning)
+    learned = FakeLearnedBrightness(calls)
+    manager = CloudRecoveryManager(hass, coordinator, insights, light_learning, learned)
     return manager, calls, (coordinator, insights, light_learning)
 
 
@@ -194,7 +213,7 @@ async def test_pending_identity_runs_a_pass_without_an_edge():
 
     await manager.async_probe()
 
-    assert calls == ["identity", "apps", "insights", "replay"]
+    assert calls == ["identity", "apps", "insights", "replay", "learned_brightness"]
 
 
 # --- AC 1: one ordered recovery pass per edge -------------------------------
@@ -215,10 +234,31 @@ async def test_transition_runs_one_ordered_recovery_pass():
     coordinator.supabase_client.available = True
     await manager.async_probe()
 
-    assert calls == ["identity", "apps", "insights", "replay"]
+    assert calls == ["identity", "apps", "insights", "replay", "learned_brightness"]
     assert insights.reload_calls == 1
     assert light_learning.replay_calls == 1
     assert manager._was_available is True
+
+
+async def test_learned_brightness_read_giving_nothing_still_succeeds():
+    """TK-994: the last step succeeds even when the read gives None."""
+    manager, calls, _parts = build_manager()
+    manager.learned_brightness.result = False
+
+    assert await manager.async_run_recovery() is True
+
+    assert calls[-2:] == ["replay", "learned_brightness"]
+    assert manager.get_status()["last_failed_step"] is None
+
+
+async def test_failed_replay_skips_the_learned_brightness_read():
+    """TK-994: the read comes after the replay, never without it."""
+    manager, calls, _parts = build_manager(replay_result=False)
+
+    assert await manager.async_run_recovery() is False
+
+    assert calls == ["identity", "apps", "insights", "replay"]
+    assert manager.learned_brightness.refresh_calls == 0
 
 
 async def test_recovery_runs_only_once_per_edge():
@@ -233,7 +273,7 @@ async def test_recovery_runs_only_once_per_edge():
     for _ in range(3):
         await manager.async_probe()
 
-    assert calls == ["identity", "apps", "insights", "replay"]
+    assert calls == ["identity", "apps", "insights", "replay", "learned_brightness"]
     assert coordinator.app_storage.sync_calls == 1
 
 
@@ -258,7 +298,7 @@ async def test_failed_step_skips_the_rest_and_retries_next_probe():
     calls.clear()
     await manager.async_probe()
 
-    assert calls == ["identity", "apps", "insights", "replay"]
+    assert calls == ["identity", "apps", "insights", "replay", "learned_brightness"]
     assert manager._was_available is True
     assert manager.get_status()["last_failed_step"] is None
 
@@ -387,7 +427,7 @@ async def test_probe_awaits_async_ping():
     await manager.async_probe()
 
     assert state["pings"] == 3
-    assert calls == ["identity", "apps", "insights", "replay"]
+    assert calls == ["identity", "apps", "insights", "replay", "learned_brightness"]
 
 
 # --- Transitional joints (tickets 03/04 not merged) -------------------------
@@ -399,7 +439,9 @@ async def test_neutral_joint_never_triggers_a_pass():
     coordinator = FakeCoordinator(calls)
     insights = MagicMock(spec=[])
     light_learning = MagicMock(spec=[])
-    manager = CloudRecoveryManager(MagicMock(), coordinator, insights, light_learning)
+    manager = CloudRecoveryManager(
+        MagicMock(), coordinator, insights, light_learning, FakeLearnedBrightness(calls)
+    )
 
     await manager.async_probe()
 
@@ -417,14 +459,16 @@ async def test_missing_replay_method_is_a_skipped_step():
     coordinator = FakeCoordinator(calls)
     insights = FakeInsightsManager(calls)
     light_learning = MagicMock(spec=[])
-    manager = CloudRecoveryManager(MagicMock(), coordinator, insights, light_learning)
+    manager = CloudRecoveryManager(
+        MagicMock(), coordinator, insights, light_learning, FakeLearnedBrightness(calls)
+    )
 
     coordinator.supabase_client.available = False
     await manager.async_probe()
     coordinator.supabase_client.available = True
     await manager.async_probe()
 
-    assert calls == ["identity", "apps", "insights"]
+    assert calls == ["identity", "apps", "insights", "learned_brightness"]
     assert manager._was_available is True
 
 
@@ -434,7 +478,9 @@ async def test_raising_probe_never_escapes_the_timer_callback():
     coordinator = FakeCoordinator(calls)
     insights = FakeInsightsManager(calls)
     light_learning = MagicMock(spec=[])
-    manager = CloudRecoveryManager(MagicMock(), coordinator, insights, light_learning)
+    manager = CloudRecoveryManager(
+        MagicMock(), coordinator, insights, light_learning, FakeLearnedBrightness(calls)
+    )
 
     async def boom() -> bool:
         raise RuntimeError("probe exploded")
@@ -488,7 +534,7 @@ async def test_setup_callback_delegates_to_the_manager():
     coordinator.supabase_client.available = True
     await async_refresh_remote_config(None)
 
-    assert calls == ["identity", "apps", "insights", "replay"]
+    assert calls == ["identity", "apps", "insights", "replay", "learned_brightness"]
 
 
 # --- AC 3 / AC 4: cloud health sensor ---------------------------------------
@@ -729,7 +775,11 @@ class TestRealClientProbe:
         insights = FakeInsightsManager(calls)
         light_learning = FakeLightLearning(calls)
         manager = CloudRecoveryManager(
-            MagicMock(), coordinator, insights, light_learning
+            MagicMock(),
+            coordinator,
+            insights,
+            light_learning,
+            FakeLearnedBrightness(calls),
         )
         coordinator.cloud_recovery = manager
 
@@ -845,7 +895,13 @@ class TestRealClientProbe:
         first_success = session.journal[journal_when_back]
         assert first_success == ("GET", "/rest/v1/ha_instances", "ok")
         assert manager.get_status()["is_available"] is True
-        assert env["calls"] == ["identity", "apps", "insights", "replay"]
+        assert env["calls"] == [
+            "identity",
+            "apps",
+            "insights",
+            "replay",
+            "learned_brightness",
+        ]
         assert env["coordinator"].app_storage.sync_calls == 1
 
         sensor = LinusBrainCloudHealthSensor(

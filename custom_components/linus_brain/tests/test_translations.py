@@ -757,3 +757,59 @@ class TestLearningPhaseTranslations:
         assert f"[{PROMISE_URL_EN}]({PROMISE_URL_EN})" in description
         assert PROMISE_URL_FR not in description
         assert self.END_DATE in description
+
+
+class TestTurnOnBrightnessSourceTranslations:
+    """
+    The attributes of the turn-on brightness setting (TK-994), EN and FR.
+
+    turn_on_brightness_source keeps stable English values (user, learned,
+    default); each language gives their label.
+    """
+
+    BASE = ("entity", "number", "turn_on_brightness", "state_attributes")
+    EXPECTED = {
+        "en": {
+            "source": "Source",
+            "user": "Set by you",
+            "learned": "Learned",
+            "default": "Default 100 %",
+            "learned_name": "Learned brightness",
+        },
+        "fr": {
+            "source": "Source",
+            "user": "Réglée par vous",
+            "learned": "Apprise",
+            "default": "Par défaut 100 %",
+            "learned_name": "Luminosité apprise",
+        },
+    }
+
+    def test_keys_exist_in_both_languages(
+        self, en_translations: dict, fr_translations: dict
+    ) -> None:
+        for lang, translations in (("en", en_translations), ("fr", fr_translations)):
+            attributes = TestConsentTranslations._lookup(translations, self.BASE)
+            assert set(attributes) == {
+                "turn_on_brightness_source",
+                "learned_turn_on_brightness",
+            }, lang
+            states = attributes["turn_on_brightness_source"]["state"]
+            assert set(states) == {"user", "learned", "default"}, lang
+            assert attributes["learned_turn_on_brightness"]["name"].strip(), lang
+
+    @pytest.mark.parametrize("language", ["en", "fr"])
+    async def test_rendered_per_language(
+        self, hass: HomeAssistant, expose_repo_integration: None, language: str
+    ) -> None:
+        translations = await async_get_translations(hass, language, "entity", [DOMAIN])
+        prefix = f"component.{DOMAIN}.entity.number.turn_on_brightness.state_attributes"
+        expected = self.EXPECTED[language]
+        source = f"{prefix}.turn_on_brightness_source"
+        assert translations[f"{source}.name"] == expected["source"]
+        for state in ("user", "learned", "default"):
+            assert translations[f"{source}.state.{state}"] == expected[state]
+        assert (
+            translations[f"{prefix}.learned_turn_on_brightness.name"]
+            == expected["learned_name"]
+        )

@@ -73,7 +73,20 @@
     },
     "number": {
       "turn_on_brightness": {
-        "name": "Luminosité de la lumière automatique - {area_name}"
+        "name": "Luminosité de la lumière automatique - {area_name}",
+        "state_attributes": {
+          "turn_on_brightness_source": {
+            "name": "Source",
+            "state": {
+              "user": "Réglée par vous",
+              "learned": "Apprise",
+              "default": "Par défaut 100 %"
+            }
+          },
+          "learned_turn_on_brightness": {
+            "name": "Luminosité apprise"
+          }
+        }
       }
     },
     "sensor": {

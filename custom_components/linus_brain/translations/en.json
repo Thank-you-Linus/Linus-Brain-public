@@ -73,7 +73,20 @@
     },
     "number": {
       "turn_on_brightness": {
-        "name": "Automatic lighting brightness - {area_name}"
+        "name": "Automatic lighting brightness - {area_name}",
+        "state_attributes": {
+          "turn_on_brightness_source": {
+            "name": "Source",
+            "state": {
+              "user": "Set by you",
+              "learned": "Learned",
+              "default": "Default 100 %"
+            }
+          },
+          "learned_turn_on_brightness": {
+            "name": "Learned brightness"
+          }
+        }
       }
     },
     "sensor": {

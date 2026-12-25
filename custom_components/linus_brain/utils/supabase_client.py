@@ -8,6 +8,7 @@ Key responsibilities:
 - Register or reclaim the cloud instance of this installation
 - Send light action data to Supabase tables
 - Fetch automation rules, apps, activities and insights from Supabase
+- Read the turn-on brightness learned per area (TK-994)
 - Use async HTTP client (aiohttp) for non-blocking I/O
 
 Destination and key (TK-194): the project URL and its publishable key are
@@ -82,6 +83,7 @@ from ..const import (
     SUPABASE_PUBLIC_KEY,
     SUPABASE_URL,
 )
+from .area_manager import valid_turn_on_brightness
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1579,3 +1581,56 @@ class SupabaseClient:
             return insights
         else:
             return None
+
+    async def fetch_learned_turn_on_brightness(self) -> dict[str, int] | None:
+        """
+        Read the turn-on brightness the cloud learned for each area (TK-994).
+
+        GET rpc/learned_turn_on_brightness (migration
+        2026-12-24_00-00_learned_turn_on_brightness): the function reads the
+        caller's own light actions only (SECURITY INVOKER, RLS), so no instance
+        id is sent.
+
+        Returns:
+            {area_id: brightness_pct} on a 200 with a list (rows whose area or
+            value is unusable are dropped, the value checked by
+            valid_turn_on_brightness); {} on a 200 with no row (not enough
+            adjustments anywhere); None when the value cannot be read: the
+            migration is not applied (404), a timeout, a 5xx, no session, the
+            cloud disabled, or a body that is not a list (the only case logged
+            as an error: a bug, not an unavailability). An expected
+            unavailability is a warning, a missing function a debug line.
+        """
+        url = f"{self.rest_url}/rpc/learned_turn_on_brightness"
+        status, rows = await self._http_get(
+            url, operation="fetch learned turn-on brightness", log_errors=False
+        )
+
+        if status == 200:
+            if not isinstance(rows, list):
+                # PostgREST always answers a list for a set-returning function:
+                # anything else is a bug, not an unavailability
+                _LOGGER.error(
+                    "Learned turn-on brightness answered without a list of rows"
+                )
+                return None
+            learned: dict[str, int] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                area_id = row.get("area_id")
+                brightness = valid_turn_on_brightness(row.get("brightness_pct"))
+                if isinstance(area_id, str) and area_id and brightness is not None:
+                    learned[area_id] = brightness
+            _LOGGER.debug(
+                f"Fetched a learned turn-on brightness for {len(learned)} area(s)"
+            )
+            return learned
+
+        if status == 404:
+            _LOGGER.debug(
+                "Learned turn-on brightness not available on the cloud yet (404)"
+            )
+        elif status != STATUS_UNAVAILABLE:
+            _LOGGER.warning(f"Learned turn-on brightness not read (status {status})")
+        return None

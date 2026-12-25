@@ -51,6 +51,7 @@ from .utils.cloud_recovery import CloudRecoveryManager
 from .utils.consent import category_accepted, category_withdrawn_at
 from .utils.event_listener import EventListener
 from .utils.insights_manager import InsightsManager
+from .utils.learned_brightness import LearnedTurnOnBrightness
 from .utils.learning_phase import async_setup_learning_phase
 from .utils.light_jump import LightJumpStore, build_meter
 from .utils.light_learning import LightLearning
@@ -643,9 +644,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     light_learning = LightLearning(hass, coordinator)
 
+    # Turn-on brightness learned per area by the cloud (TK-994): read only
+    # with the trust contract accepted and an instance known
+    learned_brightness = LearnedTurnOnBrightness(
+        hass, coordinator, coordinator.area_manager, consent_given
+    )
+
     # Cloud recovery manager: sole owner of the degraded -> nominal transition
     cloud_recovery = CloudRecoveryManager(
-        hass, coordinator, insights_manager, light_learning
+        hass, coordinator, insights_manager, light_learning, learned_brightness
     )
     coordinator.cloud_recovery = cloud_recovery
 
@@ -733,6 +740,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "activity_tracker": coordinator.activity_tracker,
         "insights_manager": insights_manager,
         "cloud_recovery": cloud_recovery,
+        "learned_brightness": learned_brightness,
         RELOAD_SIGNATURE_KEY: _reload_signature(entry),
     }
 
@@ -782,6 +790,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except Exception as err:
         _LOGGER.exception(f"Failed to load platforms: {err}")
         raise
+
+    # Learned turn-on brightness (TK-994): first read once the number entities
+    # exist (they apply it through the signal), then every hour
+    await learned_brightness.async_refresh()
+    entry.async_on_unload(learned_brightness.async_track_hourly())
 
     # NOW do the first refresh - all entities are created and can handle the data
     # This prevents race conditions where entities try to access coordinator.data before it exists

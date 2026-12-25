@@ -41,7 +41,15 @@ Entre parenthèses, le nom de l'entité Home Assistant concernée.
   lumières, de 1 à 100 % (100 % par défaut), gardé après un redémarrage. Chaque allumage automatique
   des lumières de la zone se fait à cette valeur. Les lumières déjà allumées gardent leur luminosité,
   sauf au retour de l'activité inactive (dont la baisse vient de Linus Brain) : toutes les lumières
-  allumées de la zone repassent alors à cette valeur.
+  allumées de la zone repassent alors à cette valeur. Votre réglage l'emporte toujours. Sans
+  réglage, et à partir de 5 réglages manuels de luminosité d'une lumière déjà allumée de la zone,
+  faits depuis Home Assistant par un utilisateur connecté, la valeur appliquée est la médiane de ses
+  20 derniers réglages, un réglage très éloigné des autres étant écarté ; d'ici là, 100 %. Seulement
+  avec le contrat de confiance accepté : vos réglages partent au cloud Linus, qui calcule cette
+  luminosité ; sans cloud, la dernière luminosité apprise reste appliquée. Une zone qui existait
+  avant cette version garde sa valeur comme si vous l'aviez réglée ; le service *Use learned
+  turn-on brightness* rend la main à la valeur apprise. L'entité affiche la luminosité appliquée et
+  sa source (réglée, apprise, par défaut).
 - **Seuil d'obscurité** (`dark_threshold`) : en dessous de cette luminosité, une zone équipée d'un
   capteur de luminosité est considérée comme sombre. Par défaut 20 lx ; vous pouvez le changer dans
   les options de l'intégration (« Seuil de luminosité pour obscurité »), et c'est votre valeur que
@@ -112,7 +120,7 @@ Ces fonctions ne sont **pas encore disponibles**. Elles ne sont pas promises pou
   réellement votre maison.
 - **Règles apprises de vos gestes manuels** : Linus Brain ne tire encore aucune règle de ce que vous
   faites à la main sur vos lumières. Vos réglages de luminosité et de couleur partent désormais au
-  cloud (voir plus haut), mais Linus Brain ne s'en sert pas encore pour régler ses lumières ;
-  l'extinction à la main suspend l'éclairage automatique de la zone (voir plus haut). Chaque geste
-  manuel envoyé au cloud indique s'il défait une action de Linus Brain faite dans la même zone au
-  plus 10 minutes plus tôt : c'est ce qui permettra à Linus d'apprendre de vos corrections.
+  cloud (voir plus haut) ; l'extinction à la main suspend l'éclairage automatique de la zone, et vos
+  réglages de luminosité servent à la luminosité d'allumage (voir plus haut). Chaque geste manuel
+  envoyé au cloud indique s'il défait une action de Linus Brain faite dans la même zone au plus
+  10 minutes plus tôt : c'est ce qui permettra à Linus d'apprendre de vos corrections.

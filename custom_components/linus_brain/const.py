@@ -172,13 +172,20 @@ BRIGHT_OFF_SETTLE_SECONDS = 120
 # environmental_check_interval); turning off for brightness waits the app's exit delay instead
 DEFAULT_ENVIRONMENTAL_CHECK_INTERVAL = 30
 
-# Brightness of the automatic turn-on, set per area by the user (issue public#5):
-# number.linus_brain_default_brightness_<area>. The local value alone decides,
-# whatever brightness the synced app holds; without a valid one, full brightness
+# Brightness of the automatic turn-on per area (issue public#5):
+# number.linus_brain_default_brightness_<area>. The household's value always
+# wins; else the value the cloud learned from the manual brightness adjustments
+# (TK-994, last known value kept while the cloud is unreachable); else full
+# brightness. The synced app never changes it.
 DEFAULT_TURN_ON_BRIGHTNESS_PCT = 100
 TURN_ON_BRIGHTNESS_MIN_PCT = 1
 TURN_ON_BRIGHTNESS_MAX_PCT = 100
 TURN_ON_BRIGHTNESS_STEP_PCT = 1
+# Learned turn-on brightness (TK-994): read every hour (and at setup, at the
+# Sync button, when the cloud comes back); the signal tells each area's number
+# entity to read the applied value again
+LEARNED_TURN_ON_BRIGHTNESS_REFRESH_SECONDS = 3600
+SIGNAL_TURN_ON_BRIGHTNESS_UPDATED = f"{DOMAIN}_turn_on_brightness_updated"
 
 # Cloud recovery (degraded mode -> nominal mode)
 RECOVERY_PROBE_INTERVAL = 60  # Interval (seconds) between cloud availability probes used to detect the return to nominal mode

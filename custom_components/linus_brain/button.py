@@ -46,9 +46,12 @@ async def async_setup_entry(
 
         coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
         insights_manager = hass.data[DOMAIN][entry.entry_id].get("insights_manager")
+        learned_brightness = hass.data[DOMAIN][entry.entry_id].get("learned_brightness")
 
         buttons = [
-            LinusBrainSyncButton(coordinator, insights_manager, entry),
+            LinusBrainSyncButton(
+                coordinator, insights_manager, entry, learned_brightness
+            ),
         ]
 
         async_add_entities(buttons)
@@ -75,10 +78,13 @@ class LinusBrainSyncButton(CoordinatorEntity, ButtonEntity):
         coordinator: LinusBrainCoordinator,
         insights_manager,
         entry: ConfigEntry,
+        learned_brightness=None,
     ) -> None:
         """Initialize the button."""
         super().__init__(coordinator)
         self._insights_manager = insights_manager
+        # Learned turn-on brightness (TK-994), read again with the insights
+        self._learned_brightness = learned_brightness
         self._attr_translation_key = "sync"
         self._attr_unique_id = "sync"  # Keep stable unique_id (never change this!)
         self._attr_has_entity_name = True
@@ -115,6 +121,9 @@ class LinusBrainSyncButton(CoordinatorEntity, ButtonEntity):
                 _LOGGER.info("Reloading insights from cloud...")
                 await self._insights_manager.async_reload(coordinator.instance_id)
                 _LOGGER.info("Insights reloaded")
+
+            if self._learned_brightness is not None:
+                await self._learned_brightness.async_refresh()
 
         _LOGGER.info("Syncing area states...")
         await self.coordinator.async_refresh()

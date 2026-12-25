@@ -254,10 +254,13 @@ class AreaManager:
         # Areas where a light turned off by someone else than Linus Brain stops
         # the automatic turn-on and dimming until the area is empty (issue #49)
         self._manual_off_suspended: set[str] = set()
-        # Brightness of the automatic turn-on chosen per area (issue public#5),
-        # set by the area's number entity; an area without one turns on at
-        # DEFAULT_TURN_ON_BRIGHTNESS_PCT
+        # Brightness of the automatic turn-on chosen per area by the household
+        # (issue public#5), set by the area's number entity: it always wins
         self._turn_on_brightness: dict[str, int] = {}
+        # Turn-on brightness the cloud learned per area from the manual
+        # adjustments (TK-994), the last value known; applied only where the
+        # household set none. Without either, DEFAULT_TURN_ON_BRIGHTNESS_PCT
+        self._learned_turn_on_brightness: dict[str, int] = {}
         # The margin learned per area from Linus Brain's own turn-ons (TK-956),
         # computed locally (TK-990): area id -> margin or None, set by the setup
         # (LightJumpStore.margin); None, the app's margin applies in every area
@@ -265,22 +268,65 @@ class AreaManager:
 
     def set_turn_on_brightness(self, area_id: str, value: Any) -> int:
         """
-        Remember the brightness the area's lights turn on at, and return it.
+        Remember the household's turn-on brightness of an area; return the applied one.
 
         A value that is not a number between TURN_ON_BRIGHTNESS_MIN_PCT and
-        TURN_ON_BRIGHTNESS_MAX_PCT is forgotten: the area turns on at
-        DEFAULT_TURN_ON_BRIGHTNESS_PCT.
+        TURN_ON_BRIGHTNESS_MAX_PCT is forgotten: the area turns on at its
+        learned brightness, else DEFAULT_TURN_ON_BRIGHTNESS_PCT.
         """
         brightness = valid_turn_on_brightness(value)
         if brightness is None:
             self._turn_on_brightness.pop(area_id, None)
-            return DEFAULT_TURN_ON_BRIGHTNESS_PCT
-        self._turn_on_brightness[area_id] = brightness
+        else:
+            self._turn_on_brightness[area_id] = brightness
+        return self.get_turn_on_brightness(area_id)
+
+    def clear_turn_on_brightness(self, area_id: str) -> int:
+        """Forget the household's value of an area (back to learning); return the applied one."""
+        self._turn_on_brightness.pop(area_id, None)
+        return self.get_turn_on_brightness(area_id)
+
+    def set_learned_turn_on_brightness(self, area_id: str, value: Any) -> int | None:
+        """
+        Remember the turn-on brightness learned for an area (TK-994), or forget it.
+
+        None, or a value that is not a valid turn-on brightness, forgets it.
+        Returns the value kept, or None.
+        """
+        brightness = None if value is None else valid_turn_on_brightness(value)
+        if brightness is None:
+            self._learned_turn_on_brightness.pop(area_id, None)
+        else:
+            self._learned_turn_on_brightness[area_id] = brightness
         return brightness
+
+    def get_learned_turn_on_brightness(self, area_id: str) -> int | None:
+        """The last turn-on brightness learned for an area, or None."""
+        return self._learned_turn_on_brightness.get(area_id)
+
+    def learned_turn_on_brightness_areas(self) -> set[str]:
+        """Areas holding a learned turn-on brightness."""
+        return set(self._learned_turn_on_brightness)
+
+    def get_turn_on_brightness_with_source(self, area_id: str) -> tuple[int, str]:
+        """
+        The turn-on brightness (%) applied in an area, and where it comes from.
+
+        The household's value always wins ("user"); else the last value
+        learned by the cloud ("learned"); else DEFAULT_TURN_ON_BRIGHTNESS_PCT
+        ("default").
+        """
+        user = self._turn_on_brightness.get(area_id)
+        if user is not None:
+            return user, "user"
+        learned = self._learned_turn_on_brightness.get(area_id)
+        if learned is not None:
+            return learned, "learned"
+        return DEFAULT_TURN_ON_BRIGHTNESS_PCT, "default"
 
     def get_turn_on_brightness(self, area_id: str) -> int:
         """Brightness (%) the area's lights turn on at when lighting turns them on."""
-        return self._turn_on_brightness.get(area_id, DEFAULT_TURN_ON_BRIGHTNESS_PCT)
+        return self.get_turn_on_brightness_with_source(area_id)[0]
 
     def _autolight_app(self) -> dict[str, Any] | None:
         """The automatic lighting app as stored (cloud, cache or fallback), if any.

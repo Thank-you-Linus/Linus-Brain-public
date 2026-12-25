@@ -48,6 +48,7 @@ class _FakeClient:
         )
         self.update_instance_last_seen = AsyncMock(return_value=available)
         self.fetch_area_insights = AsyncMock(return_value=None)
+        self.fetch_learned_turn_on_brightness = AsyncMock(return_value=None)
         self.fetch_activity_types = AsyncMock(return_value=None)
         self.fetch_app_with_actions = AsyncMock(return_value=None)
         self.async_ping = AsyncMock(return_value=available)

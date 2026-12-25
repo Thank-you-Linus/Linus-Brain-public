@@ -37,7 +37,14 @@ In brackets, the name of the Home Assistant entity concerned.
   100 % (100 % by default), kept after a restart. Every automatic turn-on of the area's lights uses
   this value. Lights already on keep their brightness, except when the area comes back from the
   inactive activity (whose dim is Linus Brain's own): every light of the area that is on then goes
-  back to this value.
+  back to this value. Your setting always wins. Without a setting, and from 5 manual brightness
+  adjustments of a light of the area already on, made from Home Assistant by a logged-in user, the
+  value applied is the median of its last 20 adjustments, an adjustment far from the others being
+  left out; until then, 100 %. Only with the trust contract accepted: your adjustments go to the
+  Linus cloud, which computes this brightness; without the cloud, the last learned brightness stays
+  applied. An area that existed before this version keeps its value as if you had set it; the
+  *Use learned turn-on brightness* service hands it back to the learned value. The entity shows the
+  brightness applied and its source (set, learned, default).
 - **Darkness threshold** (`dark_threshold`): below this light level, an area with an illuminance
   sensor is considered dark. 20 lx by default; you can change it in the integration options ("Dark
   Lux Threshold"), and your value is the one automatic lighting uses. While a light of the area is
@@ -98,8 +105,8 @@ These features are **not available yet**. They are not promised for any given da
   the one you set in the options (the brightness margin is learned per area, see above).
 - **Rules inferred from your habits**: automations suggested from what your home actually does.
 - **Rules learned from your manual changes**: Linus Brain draws no rule yet from what you do by hand
-  with your lights. Your brightness and color adjustments now go to the cloud (see above), but Linus
-  Brain does not use them yet to set its lights; switching a light off by hand suspends the area's
-  automatic lighting (see above). Each manual change sent to the cloud says whether it undoes an
+  with your lights. Your brightness and color adjustments now go to the cloud (see above); switching
+  a light off by hand suspends the area's automatic lighting, and your brightness adjustments serve
+  the turn-on brightness (see above). Each manual change sent to the cloud says whether it undoes an
   action of Linus Brain made in the same area at most 10 minutes earlier: this is what will let Linus
   learn from your corrections.

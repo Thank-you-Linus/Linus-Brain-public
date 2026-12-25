@@ -85,6 +85,9 @@ DEGRADED_SCOPE: dict[str, str] = {
     "Insights IA": (
         "TestCloudFallsDuringOperation::test_loaded_insights_are_still_served"
     ),
+    "Luminosité d'allumage apprise": (
+        "TestCloudFallsDuringOperation::test_learned_turn_on_brightness_still_applies"
+    ),
 }
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -188,6 +191,10 @@ class FakeCloud:
         self.insight_threshold = INSIGHT_BEFORE
         self.journal: list[dict[str, Any]] = []
         self.received_light_actions: list[dict[str, Any]] = []
+        # rpc/learned_turn_on_brightness (TK-994): the rows served, or the
+        # status of a failed answer (404: migration not applied)
+        self.learned_rows: list[dict[str, Any]] = []
+        self.learned_status = 200
 
     # -- session API used by SupabaseClient ------------------------------------
 
@@ -308,6 +315,10 @@ class FakeCloud:
             # rpc/get_latest_app_version: no published version -> const.py
             return _FakeResponse(200, None)
 
+        if path == "rpc/learned_turn_on_brightness":
+            if self.learned_status != 200:
+                return _FakeResponse(self.learned_status, text='{"code": "PGRST202"}')
+            return _FakeResponse(200, [dict(row) for row in self.learned_rows])
         if path == "ha_instances":
             if self.identity in (
                 "unknown_instance",
@@ -904,6 +915,37 @@ class TestCloudFallsDuringOperation:
         kept = insights.get_insight(INSTANCE_ID, AREA_ID, INSIGHT_TYPE)
         assert kept is not None
         assert kept["value"] == {"threshold": INSIGHT_BEFORE}
+        assert_no_unexpected_errors()
+
+    async def test_learned_turn_on_brightness_still_applies(
+        self,
+        degraded_hass,
+        config_entry,
+        setup_entry,
+        fake_cloud,
+        freezer,
+        assert_no_unexpected_errors,
+        failure_mode,
+    ):
+        """The last learned turn-on brightness (TK-994) stays applied offline."""
+        hass = degraded_hass
+        fake_cloud.learned_rows = [
+            {"area_id": AREA_ID, "brightness_pct": 40, "samples": 5, "corrections": 0}
+        ]
+        assert await setup_entry("ok") is True
+        number_id = f"number.linus_brain_default_brightness_{AREA_ID}"
+        assert float(hass.states.get(number_id).state) == 40
+
+        fake_cloud.mode = failure_mode
+        await _advance(hass, freezer, RECOVERY_PROBE_INTERVAL)
+        learned = _entry_data(hass, config_entry)["learned_brightness"]
+        assert await learned.async_refresh() is False
+
+        state = hass.states.get(number_id)
+        assert float(state.state) == 40
+        assert state.attributes["turn_on_brightness_source"] == "learned"
+        area_manager = _entry_data(hass, config_entry)["area_manager"]
+        assert area_manager.get_turn_on_brightness(AREA_ID) == 40
         assert_no_unexpected_errors()
 
     async def test_manual_light_action_is_buffered_and_persisted(

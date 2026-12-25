@@ -10,7 +10,9 @@ Key responsibilities:
 - Own the availability latch (`_was_available`) and the re-entrancy lock, so a
   recovery pass runs exactly once per unavailable -> available edge
 - Run the recovery sequence in a fixed order: instance identity -> apps and
-  activities re-sync -> insights reload -> pending light-action replay
+  activities re-sync -> insights reload -> pending light-action replay ->
+  learned turn-on brightness read (TK-994: after the replay, so the cloud
+  computes it from the replayed adjustments)
 - Stop the sequence at the first failing step and leave the latch disarmed, so
   the next probe replays the whole sequence from the beginning
 - Never run a pass while the identity is refused or the trust contract is not
@@ -63,6 +65,7 @@ class CloudRecoveryManager:
         coordinator: Any,
         insights_manager: Any,
         light_learning: Any,
+        learned_brightness: Any,
     ) -> None:
         """
         Initialize the cloud recovery manager.
@@ -72,11 +75,13 @@ class CloudRecoveryManager:
             coordinator: LinusBrainCoordinator owning the Supabase client
             insights_manager: InsightsManager to reload after a re-sync
             light_learning: LightLearning owning the pending light-action buffer
+            learned_brightness: LearnedTurnOnBrightness to read after the replay
         """
         self.hass = hass
         self.coordinator = coordinator
         self.insights_manager = insights_manager
         self.light_learning = light_learning
+        self.learned_brightness = learned_brightness
 
         self._lock = asyncio.Lock()
         # Start armed: async_setup_entry has just performed a full load, so
@@ -174,6 +179,17 @@ class CloudRecoveryManager:
             result = await result
         return result is not False
 
+    async def _refresh_learned_brightness(self) -> bool:
+        """
+        Read the learned turn-on brightness again (TK-994).
+
+        Always successful: a read giving None keeps the last known values and
+        the hourly read tries again; failing here would let a missing
+        migration block the whole recovery.
+        """
+        await self.learned_brightness.async_refresh()
+        return True
+
     async def _async_run_sequence(self) -> bool:
         """
         Run the ordered recovery sequence.
@@ -188,6 +204,7 @@ class CloudRecoveryManager:
             ("apps", self._sync_apps),
             ("insights", self._reload_insights),
             ("replay", self._replay_light_actions),
+            ("learned_brightness", self._refresh_learned_brightness),
         ):
             try:
                 if not await step():
