@@ -70,7 +70,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import aiohttp
@@ -1035,14 +1035,16 @@ class SupabaseClient:
             )
         return self._available
 
-    async def update_instance_last_seen(self, instance_id: str) -> bool:
+    async def update_instance_last_seen(self, instance_id: str, day: date) -> bool:
         """
-        Update the last_seen timestamp for an instance.
+        Send the sign of life of an instance: the local day, without the hour.
 
-        This method updates the instance's last_seen field to indicate it's still active.
+        At most once per local calendar day: the coordinator, the only caller,
+        reserves the day in the local store first (TK-995).
 
         Args:
             instance_id: The instance UUID
+            day: Local calendar day of this Home Assistant
 
         Returns:
             True if successful, False otherwise
@@ -1053,10 +1055,7 @@ class SupabaseClient:
             "instance_id": f"eq.{instance_id}",
         }
 
-        payload = {
-            "last_seen": "now()",
-            "updated_at": "now()",
-        }
+        payload = {"last_seen": day.isoformat()}
 
         _LOGGER.debug(f"Updating last_seen for instance: {instance_id}")
 

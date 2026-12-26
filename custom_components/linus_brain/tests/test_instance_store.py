@@ -8,6 +8,7 @@ Tests the persistent storage of the cloud instance identity:
 - Corruption recovery (load/save never raise)
 - The anonymous session and the recovery secret (TK-194): kept without an
   instance_id, merged into one write, a version 1 file still read
+- The local day of the last sign of life (TK-995): kept by every other write
 """
 
 import logging
@@ -240,6 +241,71 @@ class TestSessionAndSecret:
 
         for value in ("access-1", "refresh-1", "s-secret"):
             assert value not in caplog.text
+
+
+class TestLastSeenDay:
+    """Tests for the day of the last sign of life."""
+
+    @pytest.fixture(autouse=True)
+    def readable_store(self, mock_store):
+        """What was saved is what a load returns, as the real Store does."""
+
+        async def _save(data):
+            mock_store.async_load.return_value = data
+
+        mock_store.async_save.side_effect = _save
+
+    async def test_day_survives_a_reload(self, instance_store, mock_store):
+        """The saved day is read back with the identity."""
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+        assert await instance_store.async_save_last_seen_day("2026-12-24") is True
+
+        stored = await instance_store.async_load()
+
+        assert stored["last_seen_day"] == "2026-12-24"
+        assert stored["instance_id"] == "instance-abc"
+        assert stored["recovery_secret"] == "s-1"
+
+    async def test_every_other_write_keeps_the_day(self, instance_store, mock_store):
+        """Forgetting, registering again or losing the session keeps the day."""
+        await instance_store.async_save_last_seen_day("2026-12-24")
+
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+        await instance_store.async_forget_instance()
+        await instance_store.async_save("instance-new", "ha-uuid-1", "s-2")
+        await instance_store.async_save_session(None)
+
+        payload = mock_store.async_save.call_args[0][0]
+        assert payload["last_seen_day"] == "2026-12-24"
+        assert payload["instance_id"] == "instance-new"
+
+    async def test_failed_write_does_not_keep_the_day(self, instance_store, mock_store):
+        """A day that could not be written is not remembered as written."""
+        mock_store.async_save.side_effect = OSError("disk full")
+        assert await instance_store.async_save_last_seen_day("2026-12-24") is False
+
+        mock_store.async_save.side_effect = None
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+        assert "last_seen_day" not in mock_store.async_save.call_args[0][0]
+
+    @pytest.mark.parametrize("read_back", ["old_record", "nothing", "error"])
+    async def test_a_write_error_the_store_only_logs_is_seen(
+        self, instance_store, mock_store, read_back
+    ):
+        """Home Assistant's Store does not raise a write error: read back."""
+        await instance_store.async_save("instance-abc", "ha-uuid-1", "s-1")
+        mock_store.async_save.side_effect = None
+        if read_back == "nothing":
+            mock_store.async_load.return_value = None
+        elif read_back == "error":
+            mock_store.async_load.side_effect = OSError("unreadable")
+
+        assert await instance_store.async_save_last_seen_day("2026-12-24") is False
+
+        await instance_store.async_save_session(None)
+        payload = mock_store.async_save.call_args[0][0]
+        assert "last_seen_day" not in payload
+        assert payload["recovery_secret"] == "s-1"
 
 
 class TestInstanceStoreConfiguration:

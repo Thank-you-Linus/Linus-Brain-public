@@ -195,6 +195,10 @@ class FakeCloud:
         # status of a failed answer (404: migration not applied)
         self.learned_rows: list[dict[str, Any]] = []
         self.learned_status = 200
+        # Failure of the sign of life alone (PATCH ha_instances), the rest of
+        # the cloud being healthy: "timeout", "http_503" or
+        # "applied_then_timeout" (TK-995)
+        self.last_seen_failure: str | None = None
 
     # -- session API used by SupabaseClient ------------------------------------
 
@@ -232,6 +236,7 @@ class FakeCloud:
             "verb": verb,
             "path": path,
             "params": dict(params or {}),
+            "body": body,
             "served": self.mode,
         }
         self.journal.append(entry)
@@ -241,7 +246,19 @@ class FakeCloud:
         if self.mode == "http_503":
             return _FakeResponse(503, text="Service Unavailable")
 
+        if verb == "PATCH" and path == "ha_instances" and self.last_seen_failure:
+            return self._fail_last_seen(entry)
+
         return self._route(verb, path, body)
+
+    def _fail_last_seen(self, entry: dict[str, Any]) -> _FakeResponse:
+        """Fail the sign of life only, the rest of the cloud being healthy."""
+        entry["served"] = self.last_seen_failure
+        if self.last_seen_failure == "http_503":
+            return _FakeResponse(503, text="Service Unavailable")
+        # "timeout" (never received) and "applied_then_timeout" (written, the
+        # answer lost) look the same to the client
+        raise TimeoutError(f"fake cloud {self.last_seen_failure}")
 
     def _route_auth(self, verb: str, path: str) -> _FakeResponse:
         if path == "/auth/v1/health":

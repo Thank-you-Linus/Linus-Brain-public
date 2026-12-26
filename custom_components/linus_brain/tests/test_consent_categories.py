@@ -151,6 +151,16 @@ def _calls(cloud: dm.FakeCloud, verb: str, path: str) -> int:
     return sum(1 for e in cloud.journal if e["verb"] == verb and e["path"] == path)
 
 
+def _next_day(freezer: Any) -> None:
+    """
+    Move the clock to the next day, whose sign of life is not sent yet.
+
+    Without it, "the capture sends no sign of life" would hold for any capture:
+    the setup already sent the one of the day (TK-995).
+    """
+    freezer.tick(timedelta(days=1))
+
+
 def _defaults(result: dict) -> dict[str, Any]:
     """The default value of each field of a form."""
     return {
@@ -350,12 +360,14 @@ class TestRefusedManualActions:
         self,
         degraded_hass,
         cloud,
+        freezer,
         unload_after,
         hass_storage,
         assert_no_unexpected_errors,
     ):
         entry = _register(degraded_hass, {"manual_actions": False})
         data = await _setup(degraded_hass, entry, cloud)
+        _next_day(freezer)
         cloud.journal.clear()
 
         await dm._manual_light_action(degraded_hass, data["light_learning"])
@@ -428,7 +440,7 @@ class TestOptionsWithoutReload:
     """A change of the categories alone reloads nothing."""
 
     async def test_unticking_manual_actions_stops_it_and_empties_the_buffer(
-        self, degraded_hass, cloud, unload_after, assert_no_unexpected_errors
+        self, degraded_hass, cloud, freezer, unload_after, assert_no_unexpected_errors
     ):
         entry = _register(degraded_hass, None)
         data = await _setup(degraded_hass, entry, cloud)
@@ -438,6 +450,7 @@ class TestOptionsWithoutReload:
             {"context_id": "ctx-old", "entity_id": dm.LIGHT_ID}
         )
         options = dict(entry.options)
+        _next_day(freezer)
         cloud.journal.clear()
 
         with _reload_spy(degraded_hass) as reload:
@@ -629,6 +642,7 @@ class TestAdjustmentRoute:
         degraded_hass.states.async_set(dm.LIGHT_ID, "on", {"brightness": 100})
         entry = _register(degraded_hass, {"manual_actions": False})
         data = await _setup(degraded_hass, entry, cloud)
+        _next_day(freezer)
         cloud.journal.clear()
 
         self._adjust(degraded_hass, 200)
@@ -646,6 +660,7 @@ class TestAdjustmentRoute:
         entry = _register(degraded_hass, None)
         data = await _setup(degraded_hass, entry, cloud)
         assert entry.data[CONF_CONSENT_CATEGORIES] == BETA_ACCEPTED
+        _next_day(freezer)
         cloud.journal.clear()
 
         self._adjust(degraded_hass, 200)

@@ -1,17 +1,20 @@
 """
 Data Update Coordinator for Linus Brain
 
-This module manages the periodic data collection and synchronization with Supabase.
+This module collects the state of the areas and talks to the Linus cloud.
 It uses Home Assistant's DataUpdateCoordinator pattern to:
-- Aggregate area presence data every 15 minutes (heartbeat)
+- Aggregate the state of the areas for the local sensors (never sent to the
+  cloud, see docs/CLOUD_DATA.md)
 - Provide a central point for data access
 - Handle update errors gracefully
+- Send the sign of life of the installation, at most once per local day
 - Resolve the cloud identity of the installation, one request at a time per
   Home Assistant (lock shared by every coordinator, in hass.data)
 """
 
 import asyncio
 import logging
+from datetime import date
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -49,6 +52,10 @@ UPDATE_INTERVAL = None
 # Assistant (one installation, one cloud identity)
 IDENTITY_LOCK_KEY = "linus_brain_identity_lock"
 
+# How far ahead of today the stored day of the last sign of life is believed:
+# two time zones are at most 26 hours apart, so two calendar days
+MAX_LAST_SEEN_DAYS_AHEAD = 2
+
 
 # Server setting named by the single warning of a refused identity
 _REFUSAL_HINTS = {
@@ -77,7 +84,7 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
 
     This coordinator:
     - Collects presence data from all areas every 1 minute
-    - Sends aggregated data to Supabase
+    - Sends the daily sign of life of the installation
     - Provides data to sensor entities
     - Handles errors and retries
     """
@@ -120,6 +127,8 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
             IDENTITY_LOCK_KEY, asyncio.Lock()
         )
         self._recovery_secret: str | None = None
+        # Local day (ISO) of the last sign of life, reserved in the store
+        self._last_seen_day: str | None = None
         # The local instance_id was confirmed by the cloud for this identity
         self._instance_verified: bool = False
 
@@ -200,12 +209,12 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """
-        Fetch and update data (called every UPDATE_INTERVAL).
+        Refresh the local data (on demand: UPDATE_INTERVAL is None).
 
-        This is the heartbeat mechanism that:
         1. Collects current state of all areas
-        2. Sends data to Supabase
-        3. Returns aggregated data for sensors
+        2. Returns aggregated data for sensors
+
+        Nothing of it is sent to the cloud (TK-995).
 
         Returns:
             Dictionary containing area states and statistics
@@ -510,6 +519,7 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
 
         self.supabase_client.restore_session(stored)
         self._recovery_secret = stored.get("recovery_secret")
+        self._last_seen_day = stored.get("last_seen_day")
         if self.instance_id is None and stored.get("instance_id") and stored_ha_id:
             self.instance_id = stored["instance_id"]
             _LOGGER.info(f"Restored persisted instance: {self.instance_id}")
@@ -579,7 +589,7 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
             if self.instance_id is not None:
                 if self._instance_verified:
                     self.identity_state = IDENTITY_OK
-                await client.update_instance_last_seen(self.instance_id)
+                    await self._async_daily_sign_of_life(self.instance_id)
                 return self.instance_id
 
         if not self.ha_installation_id:
@@ -633,4 +643,43 @@ class LinusBrainCoordinator(DataUpdateCoordinator):
         self.identity_state = IDENTITY_OK
         self.identity_reason = None
         _LOGGER.info(f"Cloud identity ready: instance {self.instance_id}")
+        await self._async_daily_sign_of_life(data["instance_id"])
         return self.instance_id
+
+    async def _async_daily_sign_of_life(self, instance_id: str) -> None:
+        """
+        Send the sign of life, at most once per local calendar day (TK-995).
+
+        The day is reserved in the local store before the request leaves, and
+        stays reserved whatever the answer: a day without a sign of life is
+        accepted, a second one the same day is not. Must be called with the
+        identity lock held, on an instance the cloud confirmed.
+
+        Args:
+            instance_id: The confirmed instance UUID
+        """
+        today = dt_util.now().date()
+        day = today.isoformat()
+        if self._last_seen_day is not None:
+            try:
+                days_ahead = (date.fromisoformat(self._last_seen_day) - today).days
+            except (TypeError, ValueError):
+                days_ahead = None
+            # Ahead: a time zone change can bring the local day back. Further
+            # ahead, the clock was wrong that day: it must not silence the next.
+            if days_ahead is None or days_ahead > MAX_LAST_SEEN_DAYS_AHEAD:
+                _LOGGER.warning(
+                    "Stored day of the last sign of life ignored: "
+                    f"{self._last_seen_day!r} is not a possible day on {day}"
+                )
+            elif days_ahead >= 0:
+                return
+        if not await self._instance_store.async_save_last_seen_day(day):
+            _LOGGER.warning(
+                "Sign of life not sent: its day could not be saved locally, "
+                "retried at the next occasion"
+            )
+            return
+        self._last_seen_day = day
+        if not await self.supabase_client.update_instance_last_seen(instance_id, today):
+            _LOGGER.warning(f"Sign of life of {day} not received, not sent again today")

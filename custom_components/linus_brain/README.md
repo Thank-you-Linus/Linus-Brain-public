@@ -111,7 +111,7 @@ refuses one).
 #### 🔒 Row-Level Security (RLS)
 
 Every table has Row-Level Security. Each home, through its anonymous session, can only do what the integration needs for its own instance:
-register the instance and update its `last_seen`, insert light actions, read activities, apps,
+register the instance, update its `last_seen` (at most once per local calendar day, with the date only; registration itself records its exact time), insert light actions, read activities, apps,
 app actions and global insights. Everything else is refused.
 
 The database is central and run by its maintainer: a household never runs SQL. If the

@@ -7,7 +7,9 @@ Persists in .storage/linus_brain.instance:
 - the anonymous Supabase session of this home (`access_token`,
   `refresh_token`, `expires_at`, `user_id`);
 - the recovery secret returned by register_instance / reclaim_instance, the
-  only way to re-attach the instance to a new anonymous identity.
+  only way to re-attach the instance to a new anonymous identity;
+- the local day of the last sign of life (`last_seen_day`), written before the
+  request leaves so that a day never sends it twice.
 
 Key responsibilities:
 - Persist everything through Home Assistant's Store helper (atomic writes)
@@ -33,7 +35,8 @@ STORAGE_KEY = f"{DOMAIN}.instance"
 
 IDENTITY_FIELDS = ("instance_id", "ha_installation_id", "recovery_secret")
 SESSION_FIELDS = ("access_token", "refresh_token", "expires_at", "user_id")
-ALL_FIELDS = IDENTITY_FIELDS + SESSION_FIELDS
+HEARTBEAT_FIELDS = ("last_seen_day",)
+ALL_FIELDS = IDENTITY_FIELDS + SESSION_FIELDS + HEARTBEAT_FIELDS
 
 
 class InstanceStore:
@@ -168,6 +171,35 @@ class InstanceStore:
         """
         async with self._lock:
             return await self._async_write({"instance_id": None})
+
+    async def async_save_last_seen_day(self, day: str) -> bool:
+        """
+        Persist the local day whose sign of life is about to be sent.
+
+        The day is read back: Home Assistant's Store logs a write error (disk
+        full, read-only folder) without raising it. Only the day is checked
+        this way: a rotated recovery secret stays in memory after such an
+        error, so that the next write still persists it.
+
+        Args:
+            day: Local calendar day, ISO format (YYYY-MM-DD)
+
+        Returns:
+            True if the day is in the store, False otherwise
+        """
+        async with self._lock:
+            previous = self._identity
+            if not await self._async_write({"last_seen_day": day}):
+                return False
+            try:
+                stored = await self._store.async_load()
+            except Exception as err:
+                _LOGGER.warning(f"Failed to read back the sign of life day: {err}")
+                stored = None
+            if isinstance(stored, dict) and stored.get("last_seen_day") == day:
+                return True
+            self._identity = previous
+            return False
 
     async def async_save_session(self, session: dict[str, Any] | None) -> bool:
         """

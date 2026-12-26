@@ -19,7 +19,7 @@ given to a client without category_allowed, is skipped without any I/O.
 
 import json
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -41,6 +41,7 @@ from ..utils.supabase_client import (
 )
 
 LOGGER_UNDER_TEST = "custom_components.linus_brain"
+DAY = date(2026, 12, 24)
 
 # A fresh anonymous session, valid for one hour from now.
 SESSION = {
@@ -214,7 +215,17 @@ class TestUnavailableBackend:
         """Test that a 503 makes update_instance_last_seen return False."""
         client = _make_client(patches=[_FakeResponse(503, text="unavailable")])
 
-        assert await client.update_instance_last_seen("inst-123") is False
+        assert await client.update_instance_last_seen("inst-123", DAY) is False
+
+    async def test_update_instance_last_seen_sends_the_day_without_the_hour(self):
+        """Test that the sign of life carries the local day and nothing else."""
+        client = _make_client(patches=[_FakeResponse(204)])
+
+        assert await client.update_instance_last_seen("inst-123", DAY) is True
+
+        call = client.session.patch.call_args
+        assert call.kwargs["json"] == {"last_seen": "2026-12-24"}
+        assert call.kwargs["params"] == {"instance_id": "eq.inst-123"}
 
     async def test_push_rules_returns_false_on_503(self):
         """Test that a 503 makes push_rules_for_instance return False."""
@@ -381,7 +392,7 @@ class TestNetworkFailureIsNotAnException:
         client = _make_client()
         _break_network(client, failure)
 
-        assert await client.update_instance_last_seen("inst-123") is False
+        assert await client.update_instance_last_seen("inst-123", DAY) is False
 
     @pytest.mark.parametrize("failure", NETWORK_FAILURES)
     async def test_push_rules_returns_false_on_network_failure(self, failure):
@@ -464,7 +475,7 @@ class TestCircuitBreaker:
             assert await client.fetch_rules() is None
             assert await client.instance_is_owned("inst-123") is None
             assert await client.send_light_action({"entity_id": "light.salon"}) is False
-            assert await client.update_instance_last_seen("inst-123") is False
+            assert await client.update_instance_last_seen("inst-123", DAY) is False
 
             assert client.session.get.call_count == calls_when_opened
             client.session.post.assert_not_called()
@@ -534,13 +545,13 @@ class TestNoErrorLogWhenTheBackendIsDown:
         _break_network(client, TimeoutError)
         await client.fetch_rules()
         await client.send_light_action({"entity_id": "light.salon"})
-        await client.update_instance_last_seen("inst-123")
+        await client.update_instance_last_seen("inst-123", DAY)
 
         client = _make_client()
         _break_network(client, aiohttp.ClientError)
         await client.fetch_rules()
         await client.send_light_action({"entity_id": "light.salon"})
-        await client.update_instance_last_seen("inst-123")
+        await client.update_instance_last_seen("inst-123", DAY)
 
         client = _make_client(
             gets=[_FakeResponse(503, text="down")],
@@ -549,7 +560,7 @@ class TestNoErrorLogWhenTheBackendIsDown:
         )
         await client.fetch_rules()
         await client.send_light_action({"entity_id": "light.salon"})
-        await client.update_instance_last_seen("inst-123")
+        await client.update_instance_last_seen("inst-123", DAY)
 
         errors = [
             record
@@ -840,5 +851,5 @@ class TestConsentPerCategory:
             patches=[_FakeResponse(204)], category_allowed=_consent_of(entry)
         )
 
-        assert await client.update_instance_last_seen("inst-1") is True
+        assert await client.update_instance_last_seen("inst-1", DAY) is True
         client.session.patch.assert_called_once()
